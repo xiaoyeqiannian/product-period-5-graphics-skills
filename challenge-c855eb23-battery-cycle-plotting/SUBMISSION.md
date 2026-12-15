@@ -35,7 +35,10 @@ CSV 和一份作图配置 JSON，自动识别充/放电工步与有效循环、�
 - `scripts/plot_cycles.py`（附根目录同名入口 `plot_cycles.py`）：纯标准库实现，
   运行时约定按 `plot_cycles.py <数据.csv> <要求.json> <输出目录>` 调用，产出
   figure.svg + result.json。列名用别名表 + 括号单位剥离做模糊匹配，覆盖中英文
-  常见变体；容量列自动判定单列累计/分列、mAh/Ah、是否比容量。
+  常见变体；容量列自动判定单列累计/分列、mAh/Ah、是否比容量。脚本会**自动定位
+  输入**（优先命令行参数，其次 `/input/case.json` 的 `files` 列表、递归 `/input/`
+  查找 CSV/配置 JSON、或内联在 case.json 里的作图配置），输入缺失时降级为
+  `status: partial` 并如实记录，绝不编造。
 - `scripts/final_check.py`：无依赖 contract 校验器，把 `/input/case.json` 的
   `output_contract` 归一成 JSON Schema，校验 `result.case_id` 与 case 一致、全部
   必填字段存在且类型匹配（string/number/integer/boolean/array/object/null），

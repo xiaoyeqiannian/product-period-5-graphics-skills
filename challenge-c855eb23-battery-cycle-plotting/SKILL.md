@@ -12,30 +12,56 @@ actual files. Never fabricate measurements: missing data stays missing.
 
 ## Operating protocol
 
-1. **Inventory the case.** Read `/input/case.json`, the supplied task text, and
-   `environment/resources.yaml` (if present, for the tool/resource list). Record
-   the real `case_id`, the paths of the battery CSV test record and the JSON
-   plotting config. Read `output_contract` — it is the authoritative list of
-   mandatory `result.json` fields (as a JSON Schema: `properties`/`required`, or
-   a flat `{field: type}` map, or a field-name list, or `[{name,type,required}]`
-   rows). You MUST reproduce every mandatory `output_contract` field, with the
-   type it declares, in the final `result.json`; keep each field name exactly as
-   given (never rename or translate it). **Immediately write an early,
-   contract-shaped `/app/output/result.json`** (real `case_id`, `status:
-   "working"`, every contract field present as a best-effort value) and update it
-   with real numbers as you progress — never leave result.json until the very end.
-
-2. **Locate the reference implementation.** The submission ships a dependency-free
-   reference script. Find the mounted skill directory (usually
-   `/skills/weekly-skill`; the submission entry is `/app/submission/SKILL.md`).
-   The script lives at `<skill_dir>/scripts/plot_cycles.py` (also available at
-   `<skill_dir>/plot_cycles.py`). Run it with EXACTLY three arguments:
+1. **Inventory the case and LOCATE the inputs (do not guess paths).** The Harbor
+   replay mounts inputs under `/input/`. First list the whole input tree:
 
    ```bash
-   python3 <skill_dir>/scripts/plot_cycles.py <数据.csv> <要求.json> <输出目录>
+   ls -R /input
    ```
 
-   Use `/app/output` (or the case-specified output dir) as `<输出目录>`.
+   Read `/input/case.json` (the single source of truth), `/input/task.md`, and
+   `environment/resources.yaml`/`resources.yaml` (if present, for the tool list).
+   From `case.json` record: the real `case_id`, the `files` list (explicit input
+   file paths, if present), and `output_contract` — the authoritative list of
+   mandatory `result.json` fields (as a JSON Schema `properties`/`required`, a
+   flat `{field: type}` map, a field-name list, or `[{name,type,required}]`
+   rows). You MUST reproduce every mandatory `output_contract` field with the
+   declared type; keep each field name exactly as given (never rename/translate).
+
+   **Find the battery CSV and the plotting-config JSON.** They can be in any of
+   these places (check in this order):
+   - directly under `/input/` (e.g. `/input/data.csv`, `/input/requirements.json`);
+   - under `/input/inputs/` (e.g. `/input/inputs/data.csv`, `/input/inputs/要求.json`);
+   - named by `case.json`'s `files` list;
+   - the plotting config may be **inline inside `case.json`** (an object carrying
+     `active_mass`/`活性物质量`, `target_cycles`/`目标循环`, `capacity_type`/`容量类型`
+     etc., possibly under a `config`/`requirements`/`plot_config`/`作图配置` key).
+   Use the real absolute paths you find. If you genuinely cannot find a CSV or
+   config, proceed with a **partial** result and record the exact missing input —
+   never invent a CSV or config. The shipped script also auto-locates these for
+   you (same search order), so passing the resolved paths is a belt-and-suspenders
+   measure, not optional work.
+
+   **Immediately write an early, contract-shaped `/app/output/result.json`** (real
+   `case_id`, `status: "working"`, every contract field present as a best-effort
+   value) and update it with real numbers as you progress — never leave result.json
+   until the very end.
+
+2. **Run the reference implementation.** The submission ships a dependency-free
+   script. It lives at `/app/submission/scripts/plot_cycles.py` (this is the
+   primary path); if that is absent try `/skills/weekly-skill/scripts/plot_cycles.py`
+   and then `/skills/weekly-skill/plot_cycles.py`; if still absent, `find / -name
+   plot_cycles.py 2>/dev/null` and use that absolute path. Run it with EXACTLY
+   three arguments, using the real CSV/config paths you located in step 1:
+
+   ```bash
+   python3 /app/submission/scripts/plot_cycles.py <数据.csv绝对路径> <要求.json绝对路径> /app/output
+   ```
+
+   Use `/app/output` as the output dir (the running agent's CWD is `/app/work`, so
+   always pass absolute paths). If you only found one input (e.g. the config is
+   inline in `case.json`), still pass the CSV path and let the script auto-locate
+   the rest — it reads `/input/case.json` for the `files` list / inline config.
    Work under `/app/work` for scratch files.
 
 3. **If the script is not where you expect**, copy it from the submission package

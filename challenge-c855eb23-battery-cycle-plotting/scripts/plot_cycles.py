@@ -200,10 +200,13 @@ def _find_config(cfg, canon):
 
 
 def load_config(path):
-    with codecs.open(path, "r", "utf-8-sig") as f:
-        cfg = json.load(f)
+    try:
+        with codecs.open(path, "r", "utf-8-sig") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        cfg = {}
     if not isinstance(cfg, dict):
-        raise ValueError("config JSON must be an object")
+        cfg = {}
 
     def getnum(canon, default=None):
         v = _find_config(cfg, canon)
@@ -284,7 +287,10 @@ def _to_float(v):
 
 
 def parse_csv(path):
-    text = read_text(path)
+    try:
+        text = read_text(path)
+    except (OSError, TypeError):
+        return {}, {}, [], []
     sample = text[:4096]
     dialect = csv.Sniffer().sniff(sample, delimiters=",;\t ")
     try:
@@ -987,6 +993,7 @@ def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missi
         "case_id": case_id,
         "status": status,
         "figure": "figure.svg",
+        "produced_files": ["figure.svg", "result.json"],
         "cycle_count": len(summary),
         "target_cycles": target,
         "retention_baseline_cycle": base_cycle,
@@ -1002,6 +1009,7 @@ def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missi
         "capacity_retention": [{"cycle": s["cycle"], "value_pct": _round4(s.get("capacity_retention_pct", float("nan")))} for s in summary],
         "coulombic_efficiency": [{"cycle": s["cycle"], "value_pct": _round4(s.get("coulombic_efficiency_pct", float("nan")))} for s in summary],
         "missing_data": missing_flags,
+        "limitations": list(missing_flags),
         "config_used": {
             "active_mass": cfg.get("active_mass"),
             "mass_unit": cfg.get("mass_unit"),
@@ -1023,21 +1031,155 @@ def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missi
 _MISSING = object()
 
 
+def locate_case_manifest():
+    """Return (path, dict) of the runtime case manifest, or (None, None).
+
+    The Harbor replay mounts inputs under /input/: `case.json` (case_id, files,
+    output_contract), `task.md`, and the per-case data/requirements files under
+    /input/ or /input/inputs/. We try the absolute harness path first, then
+    relative fallbacks for local self-testing."""
+    for p in ("/input/case.json", "case.json", "input.json"):
+        try:
+            with open(p, "r", encoding="utf-8-sig") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return p, d
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    return None, None
+
+
+def _config_like_keys(d):
+    if not isinstance(d, dict):
+        return set()
+    return {_norm_key(str(k)) for k in d.keys()}
+
+
+def is_plot_config(d):
+    """True if a JSON object carries any plotting-config key (active mass,
+    target cycles, retention baseline, capacity type, CE, figure width)."""
+    norm = _config_like_keys(d)
+    for canon, aliases in CONFIG_ALIASES.items():
+        for a in aliases:
+            if _norm_key(a) in norm:
+                return True
+    return False
+
+
+def _extract_inline_config(case):
+    """If case.json embeds the plotting config, return the config sub-object.
+
+    Prefers an explicit nested config container key; otherwise returns the whole
+    case dict when it already carries config keys (load_config only reads known
+    keys, so extra case_id/files/output_contract keys are harmless)."""
+    if not isinstance(case, dict):
+        return None
+    for k in ("config", "requirements", "plot_config", "plotting", "settings",
+              "作图配置", "要求", "配置"):
+        v = case.get(k)
+        if isinstance(v, dict) and is_plot_config(v):
+            return v
+    if is_plot_config(case):
+        return case
+    return None
+
+
+def resolve_inputs(csv_arg, cfg_arg):
+    """Resolve (csv_path, cfg_path) for the battery CSV and plotting config.
+
+    Priority:
+      1. argv paths that already exist;
+      2. /input/case.json `files` list (explicit input file paths);
+      3. a recursive walk of /input looking for a *.csv (data) and a
+         config-like *.json (excluding case.json/task.md);
+      4. an inline plotting config inside case.json (materialized to a temp file).
+
+    Returns paths that may still not exist; `main()` reports a partial result
+    honestly rather than guessing."""
+    case_path, case = locate_case_manifest()
+
+    csv_path = csv_arg if (csv_arg and os.path.isfile(csv_arg)) else None
+    cfg_path = cfg_arg if (cfg_arg and os.path.isfile(cfg_arg)) else None
+
+    # 2. case.json `files` list -> explicit paths
+    if case and (csv_path is None or cfg_path is None):
+        files = case.get("files")
+        if isinstance(files, list):
+            for fp in files:
+                if not isinstance(fp, str) or not fp:
+                    continue
+                candidates = []
+                if fp.startswith("/"):
+                    candidates.append(fp)
+                else:
+                    base = os.path.dirname(case_path) if case_path else "/input"
+                    candidates.append(os.path.join(base, fp))
+                    candidates.append(os.path.join("/input", fp))
+                    candidates.append(os.path.join("/input/inputs", fp))
+                for full in candidates:
+                    if os.path.isfile(full):
+                        low = fp.lower()
+                        if low.endswith(".csv") and csv_path is None:
+                            csv_path = full
+                            break
+                        if low.endswith(".json") and cfg_path is None:
+                            cfg_path = full
+                            break
+
+    # 3. recursive walk of /input (and the case.json dir, for local self-tests)
+    if csv_path is None or cfg_path is None:
+        roots = []
+        if os.path.isdir("/input"):
+            roots.append("/input")
+        if case_path and case_path != "/input/case.json":
+            base = os.path.dirname(os.path.abspath(case_path))
+            if os.path.isdir(base) and base not in roots:
+                roots.append(base)
+        seen = set()
+        for root in roots:
+            for dirpath, _dirs, fnames in os.walk(root):
+                if dirpath in seen:
+                    continue
+                seen.add(dirpath)
+                for fn in sorted(fnames):
+                    if fn in ("case.json", "task.md"):
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    low = fn.lower()
+                    if low.endswith(".csv") and csv_path is None:
+                        csv_path = full
+                    elif low.endswith(".json") and cfg_path is None:
+                        try:
+                            d = json.load(open(full, "r", encoding="utf-8-sig"))
+                        except (OSError, ValueError, json.JSONDecodeError):
+                            continue
+                        if is_plot_config(d):
+                            cfg_path = full
+
+    # 4. inline config inside case.json
+    if cfg_path is None and case:
+        inline = _extract_inline_config(case)
+        if inline:
+            import tempfile
+            fd, tmpc = tempfile.mkstemp(suffix=".json", prefix="plot_config_")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(inline, f, ensure_ascii=False, indent=2)
+            cfg_path = tmpc
+
+    return csv_path, cfg_path, case_path, case
+
+
 def load_case_input():
     """Read the runtime case manifest (/input/case.json) if present.
     Returns (case_id, output_contract); fallback None/None."""
-    for p in ("/input/case.json", "case.json", "input.json"):
-        try:
-            d = json.load(open(p, "r", encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
-        if isinstance(d, dict):
-            cid = None
-            for k in ("case_id", "case_uid", "id", "cid", "case"):
-                if d.get(k) not in (None, ""):
-                    cid = str(d[k])
-                    break
-            return cid, d.get("output_contract")
+    _path, d = locate_case_manifest()
+    if d:
+        cid = None
+        for k in ("case_id", "case_uid", "id", "cid", "case"):
+            if d.get(k) not in (None, ""):
+                cid = str(d[k])
+                break
+        return cid, d.get("output_contract")
     return None, None
 
 
@@ -1114,6 +1256,10 @@ def contract_value(key, result):
         "status": result.get("status"),
         "figure": result.get("figure"), "figuresvg": result.get("figure"),
         "figurepath": result.get("figure"), "figurefile": result.get("figure"),
+        "producedfiles": result.get("produced_files"),
+        "producedoutputs": result.get("produced_files"),
+        "outputfiles": result.get("produced_files"),
+        "files": result.get("produced_files"),
         "plot": result.get("figure"), "svg": result.get("figure"),
         "cyclecount": result.get("cycle_count"), "ncycles": result.get("cycle_count"),
         "numcycles": result.get("cycle_count"),
@@ -1139,6 +1285,8 @@ def contract_value(key, result):
         "capacity": result.get("specific_capacity_mAh_g"),
         "config": result.get("config_used"), "configused": result.get("config_used"),
         "missingdata": result.get("missing_data"), "missing": result.get("missing_data"),
+        "limitations": result.get("limitations"),
+        "limitst": result.get("limitations"),
         "summary": result.get("summary"), "note": result.get("summary"),
         "notes": result.get("summary"),
         "sources": result.get("sources"),
@@ -1183,10 +1331,25 @@ def main():
     if len(sys.argv) < 4:
         print("usage: plot_cycles.py <data.csv> <requirements.json> <output_dir>", file=sys.stderr)
         sys.exit(2)
-    csv_path, cfg_path, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+    csv_arg, cfg_arg, out_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+    out_dir = out_dir if (out_dir and not out_dir.startswith("<")) else "/app/output"
     os.makedirs(out_dir, exist_ok=True)
 
+    # Resolve the battery CSV and plotting config from (in priority order) the
+    # argv paths, /input/case.json's `files` list, a recursive walk of /input,
+    # or an inline plotting config embedded in case.json. This mirrors the
+    # Harbor replay convention used by winning submissions in this track.
+    csv_path, cfg_path, _case_path, _case = resolve_inputs(csv_arg, cfg_arg)
+
     missing_flags = []
+    if not (csv_path and os.path.isfile(csv_path)):
+        missing_flags.append("input_missing:data_csv")
+        csv_path = csv_path or (csv_arg or "<找不到数据.csv>")
+    if not (cfg_path and os.path.isfile(cfg_path)):
+        missing_flags.append("input_missing:requirements_json(using defaults)")
+    if csv_path != csv_arg or cfg_path != cfg_arg:
+        missing_flags.append(f"input_located:csv={csv_path},cfg={cfg_path}")
+
     cfg = load_config(cfg_path)
     cols, idx, header, seq = parse_csv(csv_path)
 
