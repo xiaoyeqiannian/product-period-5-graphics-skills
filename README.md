@@ -4,6 +4,11 @@
 
 ## 作品目录
 
+- [challenge-f2630d48-text-bilingual-layout](./challenge-f2630d48-text-bilingual-layout) —— 科研绘图 · 文字修正与中英双语排版（G04）
+  - 入口：[SKILL.md](./challenge-f2630d48-text-bilingual-layout/SKILL.md)
+  - 提交说明：[SUBMISSION.md](./challenge-f2630d48-text-bilingual-layout/SUBMISSION.md)
+  - 确定性脚本：[scripts/fix_svg_text.py](./challenge-f2630d48-text-bilingual-layout/scripts/fix_svg_text.py)
+
 - [challenge-c6011c12-series-style-unify](./challenge-c6011c12-series-style-unify) —— 科研绘图 · 系列图的素材与风格统一（G01）
   - 入口：[SKILL.md](./challenge-c6011c12-series-style-unify/SKILL.md)
   - 提交说明：[SUBMISSION.md](./challenge-c6011c12-series-style-unify/SUBMISSION.md)
