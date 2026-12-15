@@ -1,0 +1,12 @@
+# Bohr Product 第 5 期（edition=2026-12）· 科研绘图赛道 Skill 作品集
+
+本仓库收录「玻尔 AI 产品挑战赛」2026-12 月赛（第 5 期）科研绘图（graphics）赛道的参赛 Skill 作品。
+
+## 作品目录
+
+- [challenge-c6011c12-series-style-unify](./challenge-c6011c12-series-style-unify) —— 科研绘图 · 系列图的素材与风格统一（G01）
+  - 入口：[SKILL.md](./challenge-c6011c12-series-style-unify/SKILL.md)
+  - 提交说明：[SUBMISSION.md](./challenge-c6011c12-series-style-unify/SUBMISSION.md)
+  - 确定性脚本：[scripts/unify.py](./challenge-c6011c12-series-style-unify/scripts/unify.py)
+
+每个目录即该题的一次正式提交（Skill 包），与平台提交的 `/app/submission` 内容一致。
