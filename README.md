@@ -9,4 +9,9 @@
   - 提交说明：[SUBMISSION.md](./challenge-c6011c12-series-style-unify/SUBMISSION.md)
   - 确定性脚本：[scripts/unify.py](./challenge-c6011c12-series-style-unify/scripts/unify.py)
 
+  - [challenge-0000dcf9-local-edit-versioned](./challenge-0000dcf9-local-edit-versioned) —— 科研绘图 · 局部修改与连续版本保护（G03）
+  - 入口：[SKILL.md](./challenge-0000dcf9-local-edit-versioned/SKILL.md)
+  - 提交说明：[SUBMISSION.md](./challenge-0000dcf9-local-edit-versioned/SUBMISSION.md)
+  - 确定性脚本：[scripts/svg_local_edit.py](./challenge-0000dcf9-local-edit-versioned/scripts/svg_local_edit.py)
+
 每个目录即该题的一次正式提交（Skill 包），与平台提交的 `/app/submission` 内容一致。
