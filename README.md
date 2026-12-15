@@ -24,4 +24,9 @@
   - 提交说明：[SUBMISSION.md](./challenge-c4f793cd-bio-sample-count-errorbar/SUBMISSION.md)
   - 确定性脚本：[make_plot.py](./challenge-c4f793cd-bio-sample-count-errorbar/make_plot.py)
 
+- [challenge-c429b75d-curve-digitize-redraw](./challenge-c429b75d-curve-digitize-redraw) —— 科研绘图 · 曲线图片的数据恢复与可编辑重绘（S05）
+  - 入口：[SKILL.md](./challenge-c429b75d-curve-digitize-redraw/SKILL.md)
+  - 提交说明：[SUBMISSION.md](./challenge-c429b75d-curve-digitize-redraw/SUBMISSION.md)
+  - 确定性脚本：[digitize.py](./challenge-c429b75d-curve-digitize-redraw/digitize.py)
+
 每个目录即该题的一次正式提交（Skill 包），与平台提交的 `/app/submission` 内容一致。
