@@ -14,4 +14,9 @@
   - 提交说明：[SUBMISSION.md](./challenge-0000dcf9-local-edit-versioned/SUBMISSION.md)
   - 确定性脚本：[scripts/svg_local_edit.py](./challenge-0000dcf9-local-edit-versioned/scripts/svg_local_edit.py)
 
+  - [challenge-c4f793cd-bio-sample-count-errorbar](./challenge-c4f793cd-bio-sample-count-errorbar) —— 科研绘图 · 生物实验样本计数与误差线（S04）
+  - 入口：[SKILL.md](./challenge-c4f793cd-bio-sample-count-errorbar/SKILL.md)
+  - 提交说明：[SUBMISSION.md](./challenge-c4f793cd-bio-sample-count-errorbar/SUBMISSION.md)
+  - 确定性脚本：[make_plot.py](./challenge-c4f793cd-bio-sample-count-errorbar/make_plot.py)
+
 每个目录即该题的一次正式提交（Skill 包），与平台提交的 `/app/submission` 内容一致。
