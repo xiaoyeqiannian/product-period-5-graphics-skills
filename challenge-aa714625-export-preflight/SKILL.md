@@ -19,16 +19,23 @@ Everything is done by one deterministic script (`scripts/export_artwork.py`). Yo
 
 ## The one command
 
+The script ships inside the skill package. Locate it once, then call it with absolute paths:
+
 ```bash
-python3 scripts/export_artwork.py <要求.json> <作图脚本.py> <输出目录> --case-json /input/case.json
+# the script is at one of these (both point at the same file in the eval container):
+#   /app/submission/scripts/export_artwork.py
+#   /skills/weekly-skill/scripts/export_artwork.py
+ls /app/submission/scripts/ 2>/dev/null || ls /skills/weekly-skill/scripts/ 2>/dev/null
+
+python3 /app/submission/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output --case-json /input/case.json
 ```
 
 - `<要求.json>` — the requirements config (a path you prepared; see below).
 - `<作图脚本.py>` — the plot script that defines `make_figure()`.
-- `<输出目录>` — use `/app/output` (or `/app/output/<case_id>/` if you mirror outputs there; keep it consistent).
+- `<输出目录>` — use `/app/output` (or `/app/output/<case_id>/` if you mirror outputs there; keep it consistent). **Use the absolute path**, because the agent's working directory is `/app/work`, not the skill package directory.
 - `--case-json /input/case.json` — lets the script read the real `case_id` and `output_contract` and emit a contract-complete `result.json`.
 
-The script prints a one-line JSON summary to stdout. `all_pass=true` means every measured indicator passed.
+The script prints a one-line JSON summary to stdout. `all_pass=true` means every measured indicator passed. If neither `/app/submission/scripts/` nor `/skills/weekly-skill/scripts/` exists, `find / -name export_artwork.py 2>/dev/null` and use that absolute path.
 
 ## Step-by-step workflow
 
@@ -59,8 +66,10 @@ The requirements object must provide at least `file_name` (e.g. `"fig1.tiff"`), 
 ### 4. Run export_artwork.py
 
 ```bash
-python3 scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output --case-json /input/case.json
+python3 /app/submission/scripts/export_artwork.py <要求.json> <作图脚本.py> /app/output --case-json /input/case.json
 ```
+
+(If the script is not under `/app/submission/scripts/`, use the absolute path you found in the step above, e.g. `/skills/weekly-skill/scripts/export_artwork.py`.)
 
 The script will:
 1. set the exact physical size and (if the spec does not fix a `font_size`) rescale fonts proportionally, run `tight_layout`, and iterate until no text/label is clipped at the figure edge;
