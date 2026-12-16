@@ -129,8 +129,13 @@ actual files. Never fabricate measurements: missing data stays missing.
   Current in `mA` vs `A` does **not** change capacity values (only used for sign).
 - Two capacity recording conventions are supported:
   1. **Single capacity column** (cumulative, possibly signed). Charge capacity =
-     |cap(charge end) − cap(charge start)|; discharge capacity =
-     |cap(discharge end) − cap(charge end)|.
+     |cap(charge peak) − cap(charge start)|, where "charge start" is the capacity
+     at the row *just before charging begins* (the pre-charge rest value / cycle
+     bottom), **not** the first charge row (which may already have accumulated
+     charge between sampling points); discharge capacity =
+     |cap(discharge end) − cap(charge peak)|. The charge curve is referenced to
+     the same pre-charge baseline and the discharge curve to the charge peak, so
+     the figure always matches the computed numbers.
   2. **Separate charge/discharge capacity columns** (`Charge_Capacity`,
      `Discharge_Capacity`, `Q charge`, `Q discharge`, 充电容量, 放电容量). Use their
      per-cycle end values directly.

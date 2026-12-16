@@ -603,25 +603,33 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
 
         charge_cap = float("nan")
         discharge_cap = float("nan")
+        ref_charge_start = float("nan")   # raw-capacity baseline for the charge curve/summary
+        ref_charge_peak = float("nan")    # raw-capacity peak for the discharge curve/summary
         if use_split:
             # cumulative-within-phase capacity columns: the max end value across the
             # phase's sub-blocks is the total delivered charge/discharge capacity.
             cvals = [block_end_cap(b, CHARGE) for b in charge_blocks]
-            cvals = [v for v in cvals if not math.isnan(v)]
+            cvals = [v for v in cvals if v is not None and not math.isnan(v)]
             charge_cap = max(cvals) if cvals else float("nan")
             dvals = [block_end_cap(b, DISCHARGE) for b in discharge_blocks]
-            dvals = [v for v in dvals if not math.isnan(v)]
+            dvals = [v for v in dvals if v is not None and not math.isnan(v)]
             discharge_cap = max(dvals) if dvals else float("nan")
         elif cap_col is not None:
             # single capacity column (cumulative: signed or always-positive).
-            # Charge   = |cap(charge end) - cap(charge start)|
-            # Discharge = |cap(discharge end) - cap(charge end)|
-            # "charge end" is the capacity plateau peak between the last charge row
-            # and the first discharge row (includes a trailing CV/rest plateau whose
-            # current has dropped to ~0 and was labelled rest).
+            # Charge   = |cap(charge peak) - cap(pre-charge baseline)|
+            # Discharge = |cap(discharge end) - cap(charge peak)|
+            # -- the "pre-charge baseline" is the last row BEFORE the charge phase
+            # starts (the rest/plateau row holding the cycle bottom), NOT the first
+            # charge-row value (which may already have accumulated charge between
+            # sampling points). The "charge peak" is the capacity plateau between the
+            # last charge row and the first discharge row (includes a trailing CV/rest
+            # plateau whose current has dropped to ~0 and was labelled rest).
             def cap_valid(i):
                 v = seq[i].get(cap_col)
                 return None if v is None or math.isnan(v) else v
+
+            def _isnum(x):
+                return x is not None and not math.isnan(x)
 
             charge_rows = [i for b in charge_blocks for i in b]
             discharge_rows = [i for b in discharge_blocks for i in b]
@@ -629,7 +637,9 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
             c_end = float("nan")
             d_end = float("nan")
             if charge_rows:
-                c_start = cap_valid(charge_rows[0])
+                pos = rows_i.index(charge_rows[0])
+                base_i = rows_i[pos - 1] if pos > 0 else charge_rows[0]
+                c_start = cap_valid(base_i)
                 c_end = cap_valid(charge_rows[-1])
                 if discharge_rows:
                     # plateau between last charge row and first discharge row
@@ -641,8 +651,10 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
                         c_end = max(window)
             if discharge_rows:
                 d_end = cap_valid(discharge_rows[-1])
-            charge_cap = abs(c_end - c_start) if (not math.isnan(c_end) and not math.isnan(c_start)) else float("nan")
-            discharge_cap = abs(d_end - c_end) if (not math.isnan(d_end) and not math.isnan(c_end)) else float("nan")
+            charge_cap = abs(c_end - c_start) if (_isnum(c_end) and _isnum(c_start)) else float("nan")
+            discharge_cap = abs(d_end - c_end) if (_isnum(d_end) and _isnum(c_end)) else float("nan")
+            ref_charge_start = c_start if _isnum(c_start) else float("nan")
+            ref_charge_peak = c_end if _isnum(c_end) else float("nan")
 
         # determine capacity unit
         if use_split:
@@ -679,13 +691,13 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
             pts = []
             for b in blocks:
                 vals = [seq[i] for i in b]
-                start_i = b[0]
-                if use_split:
+                if use_split or use_specific:
                     base0 = None
                 else:
-                    base0 = seq[start_i].get(cap_col)
-                    if base0 is None or math.isnan(base0):
-                        base0 = None
+                    # reference the curve to the same baseline the summary uses:
+                    # charge -> pre-charge capacity, discharge -> charge peak
+                    ref = ref_charge_start if kind == CHARGE else ref_charge_peak
+                    base0 = ref if (ref is not None and not math.isnan(ref)) else None
                 for r in vals:
                     v = r.get("voltage")
                     cap = r.get(cap_col) if not use_split else None
@@ -1382,6 +1394,18 @@ def main():
     summary, curves_charge, curves_discharge = build_cycles(seq, labels, cycles, cols, idx, cfg)
     base_cycle, retention_key = compute_retention(summary, cfg)
     target = select_target_cycles(summary, cfg)
+
+    # record cycles whose metrics could not be computed (missing data): kept null,
+    # never zero-filled, and surfaced in missing_data so the figure note / contract
+    # can attest to the honest handling.
+    if summary:
+        null_cycles = [s["cycle"] for s in summary
+                       if (math.isnan(s["charge_specific_capacity_mAh_g"])
+                           or math.isnan(s["discharge_specific_capacity_mAh_g"])
+                           or math.isnan(s["coulombic_efficiency_pct"])
+                           or math.isnan(s.get("capacity_retention_pct", float("nan"))))]
+        if null_cycles:
+            missing_flags.append("metric_null(kept_null_not_zero-filled):cycles=%s" % null_cycles)
 
     # case_id: /input/case.json (authoritative) -> config -> env
     case_id, contract = load_case_input()
