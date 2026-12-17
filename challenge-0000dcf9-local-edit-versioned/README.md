@@ -8,20 +8,31 @@
 | 文件 | 作用 |
 |---|---|
 | `SKILL.md` | 入口（含 `name`/`description` YAML frontmatter），完整操作步骤与判断规则 |
+| `scripts/run_case.py` | 一键驱动：读 case.json → 逐轮字节级修改 → verify → 落 result.json/对照/记录（stdlib only） |
 | `scripts/svg_local_edit.py` | 字节级 SVG 局部编辑工具（stdlib only）：`locate` / `edit` / `replace` / `verify` / `render` |
 | `references/svg-editing-guidelines.md` | SVG 目标定位、材质/形状/替换的编辑对照表、保护范围核实 |
-| `references/output-schema.md` | result.json 契约模板（以输入 output_contract 为准） |
+| `references/output-schema.md` | result.json 契约模板（以输入 output_contract 为准，含扁平/Schema 两种形态） |
 | `SUBMISSION.md` | 评审说明（好任务 / 好作品 / 好效果） |
 | `README.md` | 本文档 |
 
 ## 如何调用（运行时）
 
-评测机把 Skill 挂载到 `/skills/weekly-skill`，输入在 `/input/case.json` + `task.md`。AI 按 `SKILL.md`
-的步骤：读取输入 → 重建版本链 → 定位目标 → 用 `scripts/svg_local_edit.py` 应用局部编辑 → `verify`
-断言保护区字节不变 → 渲染预览 → 落 `/app/output/<case_id>/` 产物与 `result.json`。
+评测机把 Skill 挂载到 `/app/submission`（同时 `/skills/weekly-skill`），输入在 `/input/case.json` +
+`/input/task.md`，工作目录 `/app/work`，结果目录 `/app/output`。AI 按 `SKILL.md` 的步骤：
+先跑一键驱动 `run_case.py`（读输入 → 重建版本链 → 定位目标 → 字节级编辑 → `verify` 保护区不变
+→ 落产物/result.json），驱动解析不了时按手工步骤降级；最后核对 `result.json` 覆盖 `output_contract`。
+
+运行时脚本用**绝对路径**（工作目录是 `/app/work`，相对路径找不到脚本）：
 
 ```bash
-# 本地自测最小示例
+SKILL_DIR=/app/submission
+[ -f "$SKILL_DIR/scripts/svg_local_edit.py" ] || SKILL_DIR=/skills/weekly-skill
+python3 "$SKILL_DIR/scripts/run_case.py" /input/case.json /app/output --work /app/work
+```
+
+本地自测用当前目录相对路径：
+
+```bash
 python3 scripts/svg_local_edit.py locate fig.svg --id markerA
 python3 scripts/svg_local_edit.py edit fig.svg --id markerA --set fill=#ff7f0e
 python3 scripts/svg_local_edit.py verify fig_edited.svg fig.svg --target markerA --protect axis --protect curve

@@ -12,13 +12,20 @@
 
 ## output_contract 字段
 
-- 输入的 `output_contract` 是 `{字段名: 类型}` 映射（类型常见 `string` / `array` / `number` / `object`）。
+input `case.json` 的 `output_contract` 常见两种形态，**都要认得**、以实际读到的为准：
+
+**形态 A · 扁平映射**：`"output_contract": {"modified_figure": "string", "change_log": "array", ...}`
+
+**形态 B · JSON-Schema**：`"output_contract": {"type": "object", "required": ["case_id", "modified_figure", ...], "properties": {"case_id": {"type": "string"}, ...}}`
+——必填字段取 `required` 数组，每个字段的类型取 `properties.<字段>.type`。
+
 - result.json 顶层必须逐字段出现，值类型与提示一致：
   - `string` → 单字符串
   - `array` → JSON 数组
   - `number` → 数字（不要写成字符串）
   - `object` → JSON 对象
 - 字段名原样保留（大小写、下划线），不要翻译、不要改名。
+- `run_case.py` 会尽力自动产出这些字段；agent 交付前必须逐个核对（缺/错就补正）。
 
 ## 建议附带的公共字段（不强制，但利于对照评审）
 
@@ -42,7 +49,7 @@
 }
 ```
 
-- 路径一律相对 `/app/output/<case_id>/`。
+- 路径一律相对 `/app/output/`（产物平铺在 `/app/output/` 下，`result.json` 同目录）。
 - `change_log` 覆盖所有轮次，展示「基于哪一版底图 + 只改了什么 + 保护是否验证通过」，这是本题「连续版本保护」评分维度的直接证据。
 
 ## 红线
