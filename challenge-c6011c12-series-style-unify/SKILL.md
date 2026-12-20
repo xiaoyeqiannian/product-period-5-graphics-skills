@@ -65,20 +65,24 @@ python3 /app/submission/scripts/unify.py \
 ```
 
 脚本做什么（全部确定性、可复现）：
-1. 从 style.json 抽取调色板/字体/线型，写入 `style_config.json`。
-2. 对**所有**图稿用**同一张全局配色表**改色（同一源颜色在所有图里映射到同一目标色、保持不同对象的颜色数量与区分度），并统一字体族、描边宽度/线型；其余（几何、文本、结构）原样保留——**文字/背景/墨线不会被改色**。
-3. 若有 `terms.csv`：替换 `<text>` 内的名称，写出变更记录。
-4. 尽力渲染每张图成 PNG 预览；渲染失败时在报告里如实标注。
+1. 从 style.json 抽取调色板/字体/线型，写入 `style_config.json`；并自动发现「对象名→颜色」映射（若 style.json 明确给出）写入 `object_styles`。
+2. 对**所有**图稿用**同一张全局配色表**改色（同一源颜色在所有图里映射到同一目标色、保持不同对象的颜色数量与区分度），并统一字体族、描边宽度/线型；其余（几何、文本、结构）原样保留——**文字/背景/墨线不会被改色**（近灰描边/深灰中性色也归墨色、不改）。
+3. **跨图标注统一（对象 + 文本一起）**：把**同名 `<text>` 标注**在各图里不一致的对象样式归一到同一值，覆盖——形状 `fill`、形状 `stroke`（描边色）、形状 `stroke-width`/`stroke-dasharray`（线型，仅当 style.json 未给全局值时）、文本 `font-size`（字号）、文本 `font-family`/`fill`（字体/文本色）。颜色优先 object_styles → 确认调色板中已有的色 → 多数色；字号/字体/线型按多数值。**标注文字按剥掉 `<tspan>` 等内层标签后的字面文字关联**（matplotlib 导出的 `<text><tspan>…</tspan></text>` 也能正确关联）。直接修「同一对象在 A 图红、B 图紫」「描边在 A 图深灰、B 图中灰」「同一标注在图间字号 12 vs 16」「同一对象在图间虚线 4,2 vs 实线」这类跨图裂口。
+3b. **跨图身份键统一（无文本标注对象也覆盖）**：除同名 `<text>` 标注外，脚本还会按元素身份键（`id`/`aria-label`/`data-name`/`data-id`/`name`，退到 `class` 的 token）把同一对象在图间不一致的形状 `fill`/`stroke`/`stroke-width`/`stroke-dasharray` 归一到同一值。这能覆盖「对象只在图里标了 id/name、没有可见文本标注」的跨图裂口。颜色优先 object_styles → 确认调色板已有色 → 多数色；`stroke-width`/`stroke-dasharray` 在 style.json 未给全局值时按多数值统一。
+3c. **内联样式与属性形式同等处理**：对象的 `fill`/`stroke`/`stroke-width` 无论写在 `fill="..."` 属性还是内联 `style="fill:...;stroke:..."`（Inkscape/Illustrator 导出常见）里，脚本都能读、都能统一到同一值；改写时保持作者写法（内联形式就改内联）。
+4. 若有 `assets_map.json` + 素材 SVG：脚本会**确定性嵌入**素材（按 id/aria-label/data-name/class 或同名 `<text>` 标注定位目标对象，把其画法替换成素材 SVG 的图形、保留原位置原尺寸）；定位不到时如实记录 `unlocated` 并跳过，绝不硬塞。
+5. 若有 `terms.csv`：替换 `<text>` 内的名称，写出变更记录。
+6. 直接产出 `/app/output/result.json`（含真实 case_id + 尽量覆盖 output_contract 字段 + 诚实 status/sources/limitations）；同时 `/app/work/result.fields.json` 存全部过程字段。
+7. 尽力渲染每张图成 PNG 预览；渲染失败时在报告里如实标注。
 
 脚本结果写到 `/app/work/`（过程文件）与 `/app/output/`（最终产物）。
 
-### Step 3.5 · 素材复用（有 assets_map.json 时才做，独立评分维度）
-脚本已把素材清单与 assets_map 写进 `asset_map.json`，但**真正把素材用进图稿由你完成**（素材与目标对象的语义对应只能由你判断）：
-1. 读 `asset_map.json`（含 assets_map.json 原样 mapping 与素材文件清单）。
-2. 弄清每条映射：哪个对象/角色 → 用哪个素材 SVG。素材 SVG 就在 `inputs/series/` 下。
-3. 对每条映射：在目标图稿里找到对应对象（按 `id`/`aria-label`/文本标注/形状语义定位），把该对象的**画法**替换成素材 SVG 的图形内容——**保留目标对象的原位置与原尺寸**（用 `<g transform="translate(...) scale(...)">` 包裹素材的图形），删除目标对象旧画法、引用素材画法；定位不到时不硬塞，记入 `limitations`。
-4. 替换后核对：对象数量不变、该对象出现在正确图稿的正确位置、素材画法来自真实素材文件、其余科学内容未动。
-5. 完成后再解一次 `asset_map.json`：更新为「素材文件 → 图稿 → 对象/位置」的可复用对应表。
+### Step 3.5 · 素材复用复核（有 assets_map.json 时才做，独立评分维度）
+脚本已**自动**把素材嵌入图稿并写入 `asset_map.json`（含 embed_log）。你要做的是**复核与补救**（素材与目标对象的语义对应由脚本定位 + 你复核）：
+1. 读 `asset_map.json` 的 `embed_log`：哪些素材被 `embedded`、哪些 `unlocated`/`skipped`。
+2. 对每条 `unlocated` 的映射：在目标图稿里找到对应对象（按 `id`/`aria-label`/文本标注/形状语义定位），把该对象的**画法**替换成素材 SVG 的图形内容——**保留目标对象的原位置与原尺寸**（用 `<g transform="translate(...) scale(...)">` 包裹素材图形）；定位不到时不硬塞，记入 `limitations`。
+3. 对已 `embedded` 的：核对对象数量不变、该对象出现在正确图稿的正确位置、素材画法来自真实素材文件、其余科学内容未动。
+4. 完成后更新 `asset_map.json` 为「素材文件 → 图稿 → 对象/位置」的可复用对应表。
 
 ### Step 4 · 复核（不能跳过）
 逐张打开（读取）输出的 SVG，核对：
@@ -96,12 +100,11 @@ python3 /app/submission/scripts/unify.py ... --spec /app/work/style_config.json
 ### Step 5 · 渲染 PNG 预览
 若 Step 3 未产出 PNG：按运行环境 `environment/resources.yaml` 里的可用工具渲染（browser-automation / office-renderer / cairosvg / rsvg 谁有就用谁）。渲染不出的，在 result.json 与报告里如实标注「未渲染/原因」，不要删掉 SVG 交付。
 
-### Step 6 · 写 result.json
-在 `/app/output/result.json` 写：
-- `case_id`：与输入一致。
-- output_contract 的**全部**字段（值取自真实产物：真实文件路径、真实项数、真实状态）。
-- 附加诚实字段：`status`（ok/partial）、`produced_files`（实际产出的文件清单）、`style_config`、`asset_map`、`changes`（改了什么：如「重着色 N 处、统一字体、替换素材 M 处、术语替换 K 处」）、`limitations`（未能完成/未验证的项）、`sources`（规则来自哪些输入文件）。
-- **不编造**「已验证兼容性」「已运行的软件」「原始数据」等不存在的事实。
+### Step 6 · 补齐 result.json
+脚本已在 `/app/output/result.json` 写了含真实 `case_id` 的基线（status/produced_files/svg_files/png_files/style_config/asset_map/changes/color_map/limitations/sources + output_contract 原文）。你要做的是**读它、补全、再写回**（不要删已有键、不要改 case_id）：
+- output_contract 里脚本覆盖不到的字段，用真实产物补上：真实文件路径、真实项数、真实状态、真实数量。
+- 需要保留/新增的字段用产物事实填，**不编造**「已验证兼容性」「已运行的软件」「原始数据」等不存在的事实。
+- 所有值只取自实际跑出的文件与日志；办不到就写进 `limitations`。
 
 ### Step 7 · 收尾自检
 - result.json 可被 `json.load` 正常解析，`case_id` 非占位符，output_contract 字段无缺失。

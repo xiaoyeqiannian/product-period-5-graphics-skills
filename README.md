@@ -13,6 +13,7 @@
   - 入口：[SKILL.md](./challenge-c6011c12-series-style-unify/SKILL.md)
   - 提交说明：[SUBMISSION.md](./challenge-c6011c12-series-style-unify/SUBMISSION.md)
   - 确定性脚本：[scripts/unify.py](./challenge-c6011c12-series-style-unify/scripts/unify.py)
+  - 标签边界核验：[scripts/fit_label.py](./challenge-c6011c12-series-style-unify/scripts/fit_label.py)
 
   - [challenge-0000dcf9-local-edit-versioned](./challenge-0000dcf9-local-edit-versioned) —— 科研绘图 · 局部修改与连续版本保护（G03）
   - 入口：[SKILL.md](./challenge-0000dcf9-local-edit-versioned/SKILL.md)
