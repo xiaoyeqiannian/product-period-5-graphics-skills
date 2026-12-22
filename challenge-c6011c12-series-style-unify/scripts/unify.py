@@ -113,7 +113,7 @@ def rgb_of(color):
         h = c[1:]
         if len(h) in (3, 4):
             h = ''.join(ch * 2 for ch in h)
-        if len(h) == 6:
+        if len(h) in (6, 8):
             return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
         return (128, 128, 128)
     m = re.match(r'rgba?\(([^)]*)\)', c)
@@ -160,64 +160,148 @@ def sort_key_color(c):
     return (_CLASS_ORDER[classify(c)], hue_of(c), luminance(c))
 
 
+_PAINT = r'(?:fill|stroke|color|stop-color|flood-color|lighting-color)'
+_LITERAL = r'(?:#(?:[\da-f]{8}|[\da-f]{6}|[\da-f]{4}|[\da-f]{3})|rgba?\([^()]*\))'
+_DECL = re.compile(r'(?:^|[;{])\s*'+_PAINT+r'\s*:\s*('+_LITERAL+r')(?=\s*(?:!important\s*)?(?:[;}]|$))', re.I)
+_ATTRIBUTE = re.compile(r"""\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2""", re.S)
+_VALUE = re.compile(r'\s*('+_LITERAL+r')\s*', re.I)
+
+
+def paint_spans(text):
+    """Only literal paint declarations. Keep fragment IDs, URLs and labels intact."""
+    for token in _TAG_TOKEN_RE.finditer(text):
+        raw = token.group()
+        if raw.startswith('<style'):
+            for m in _DECL.finditer(raw):
+                yield token.start()+m.start(1), token.start()+m.end(1)
+        elif token.group(2) and not token.group(1):
+            for attr in _ATTRIBUTE.finditer(raw):
+                name, _, value = attr.groups()
+                offset = token.start()+attr.start(3)
+                if name == 'style':
+                    matches = _DECL.finditer(value)
+                elif re.fullmatch(_PAINT, name):
+                    match = _VALUE.fullmatch(value)
+                    matches = (match,) if match else ()
+                else:
+                    continue
+                for m in matches:
+                    yield offset+m.start(1), offset+m.end(1)
+
+
 def collect_colors_in_text(text):
-    found, seen = [], set()
-    for m in HEX.finditer(text):
-        c = m.group(0)
-        if normalize_color(c) not in seen:
-            seen.add(normalize_color(c))
-            found.append(c)
-    for m in RGB.finditer(text):
-        c = m.group(0)
-        if normalize_color(c) not in seen:
-            seen.add(normalize_color(c))
-            found.append(c)
-    return found
+    found = {}
+    for a, b in paint_spans(text):
+        found.setdefault(normalize_color(text[a:b]), text[a:b])
+    return list(found.values())
+
+
+def paint_parts(c):
+    """Separate literal opacity from the pigment used for palette matching."""
+    c = normalize_color(c)
+    if c.startswith('#') and len(c) == 9:
+        return c[:7], c[7:]
+    match = re.fullmatch(r'rgba\(([^,]+,[^,]+,[^,]+),\s*([^,]+)\)', c)
+    alpha = None
+    if match:
+        c, alpha = 'rgb(' + match[1] + ')', match[2].strip()
+    channels = re.fullmatch(r'rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)', c)
+    if channels:
+        rgb = tuple(map(int, channels.groups()))
+        if max(rgb) <= 255:
+            c = '#%02x%02x%02x' % rgb
+    return c, alpha
+
+
+def palette_paint(source, target):
+    _, alpha = paint_parts(source)
+    if alpha is None or paint_parts(target)[1] is not None:
+        return target
+    if source.strip().startswith('#'):
+        if target.startswith('#'):
+            return normalize_color(target) + alpha
+        alpha = str(int(alpha, 16) / 255)
+    if target.startswith('rgb('):
+        return 'rgba(' + target[4:-1] + ', ' + alpha + ')'
+    return 'rgba(%d, %d, %d, %s)' % (*rgb_of(target), alpha)
 
 
 def build_global_color_map(all_fig_colors, palette, explicit):
     """全局颜色映射：所有图共用一张表，亮度分级 + 色调 1:1。"""
     m = {k: v for k, v in (explicit or {}).items() if v}
     pal = unique([c for c in palette if isinstance(c, str) and is_color(c)])
+    locked = {normalize_color(k) for k in m}
+    # Exact overrides win. Extend only unambiguous opaque pigment mappings.
+    overrides = {}
+    for key, value in m.items():
+        if is_color(key) and is_color(value):
+            src, sa = paint_parts(key)
+            dst, da = paint_parts(value)
+            if sa is None and da is None:
+                overrides.setdefault(src, set()).add(dst)
+    for c in all_fig_colors:
+        targets = overrides.get(paint_parts(c)[0])
+        if normalize_color(c) not in locked and targets and len(targets) == 1:
+            m[c] = palette_paint(c, next(iter(targets)))
+    locked.update(normalize_color(k) for k in m)
     pal_norm = {normalize_color(c) for c in pal}
     for c in all_fig_colors:
-        if normalize_color(c) in pal_norm:
+        if normalize_color(c) in pal_norm and normalize_color(c) not in locked:
             m[c] = c
     pal_by_class = {'bg': [], 'ink': [], 'data': []}
+    seen_paints = set()
     for c in pal:
-        pal_by_class[classify(c)].append(c)
+        key = paint_parts(c)
+        if key not in seen_paints:
+            seen_paints.add(key)
+            pal_by_class[classify(c)].append(c)
+    # Reserve existing assignments before processing any new pigments.
+    occupied = {paint_parts(v)[0] for v in m.values() if is_color(v)}
+    occupied.update(paint_parts(c)[0] for c in all_fig_colors
+                    if normalize_color(c) not in locked)
     for cls in pal_by_class:
-        pal_by_class[cls].sort(key=lambda c: (hue_of(c), luminance(c)))
-    todo = [c for c in all_fig_colors if c not in m]
+        pal_by_class[cls].sort(key=lambda c: (paint_parts(c)[0] in occupied,
+                                             hue_of(c), luminance(c)))
+    todo = [c for c in all_fig_colors if c not in m and normalize_color(c) not in locked]
     todo.sort(key=sort_key_color)
     idx = {'bg': 0, 'ink': 0, 'data': 0}
+    pigments = {paint_parts(c)[0]: c for c in pal if paint_parts(c)[1] is None}
+    for key, value in m.items():
+        if is_color(key) and is_color(value):
+            base, opacity = paint_parts(value)
+            if base in pigments and opacity == paint_parts(key)[1]:
+                pigments.setdefault(paint_parts(key)[0], base)
     for c in todo:
+        pigment = paint_parts(c)[0]
+        if pigment in pigments:
+            m[c] = palette_paint(c, pigments[pigment])
+            continue
         cls = classify(c)
         cands = pal_by_class[cls]
         if not cands:
             m[c] = c
             continue
-        m[c] = cands[idx[cls] % len(cands)]
+        pigments[pigment] = cands[idx[cls] % len(cands)]
+        m[c] = palette_paint(c, pigments[pigment])
         idx[cls] += 1
     return m
 
 
 def apply_color_map(text, colormap):
-    """全局老色→新色替换。只替换“完整颜色 token”：老色后不得紧跟十六进制数字，
-    避免 3 位短色（#fff）把 6 位色（#ffffff）的前半截改掉；老色前不得是 # 或十六进制数字。"""
-    pairs = [(a, b) for a, b in colormap.items()
-             if a and b and normalize_color(a) != normalize_color(b)]
-    pairs.sort(key=lambda p: len(p[0]), reverse=True)
-    changed = 0
-    applied = []
-    for old, new in pairs:
-        prefix = r'(?<![0-9a-fA-F#])' if old.startswith('#') else ''
-        pat = re.compile(prefix + re.escape(old) + r'(?![0-9a-fA-F])')
-        text, n = pat.subn(new, text)
-        changed += n
-        if n:
-            applied.append((old, new))
-    return text, changed, applied
+    lookup = {normalize_color(k): v for k, v in colormap.items() if k and v}
+    parts, applied = [], {}
+    cursor = count = 0
+    for a, b in paint_spans(text):
+        old = text[a:b]
+        key = normalize_color(old)
+        new = lookup.get(key)
+        if new and normalize_color(new) != key:
+            parts.extend((text[cursor:a], new))
+            cursor = b
+            count += 1
+            applied[old, new] = None
+    parts.append(text[cursor:])
+    return ''.join(parts), count, list(applied)
 
 
 def apply_typography(text, spec):
@@ -229,6 +313,19 @@ def apply_typography(text, spec):
         text, n = _FONT_FAMILY.subn(lambda m: f'font-family="{ff}"', text)
         if n:
             changes.append(f"font-family ×{n}")
+        # Explicit global family must also win over author CSS and font shorthand.
+        from html import escape
+        declaration = 'font-family:' + escape(ff, quote=True) + ' !important'
+        def override_font(match):
+            tag = match.group()
+            attr = re.search(r"""\sstyle\s*=\s*(["'])(.*?)\1""", tag, re.S)
+            if not attr:
+                return _insert_attr(tag, f' style="{declaration}"')
+            old = attr.group(2).rstrip(' ;')
+            if old.split(';')[-1].strip() == declaration:
+                return tag
+            return tag[:attr.start(2)] + (old + ';' if old else '') + declaration + tag[attr.end(2):]
+        text = re.sub(r'<(?:text|textPath|tspan)(?=[\s/>])[^>]*>', override_font, text)
         block = _CSS_TMPL % ff
         if '<style>' not in text:
             if '</defs>' in text:
@@ -273,11 +370,15 @@ def _serialize_inline_style(d):
     return ';'.join(f'{k}:{v}' for k, v in d.items())
 
 
+def _style_field(tag, name):
+    return re.search(r'(?<![\w:.-])' + re.escape(name) + r"""\s*=\s*(["'])(.*?)\1""", tag, re.S)
+
+
 def set_style_attrs(tag, style, css_rules=None):
     """在开始标签上设置/改写白名单内的样式属性，返回 (新标签, 改了几处)。
 
     若目标属性原本写在内联 style="k:v;..." 里，就改内联样式（保持作者写法，且内联样式
-    CSS 优先级高于展示属性）；若属性当前只来自 <style> 块 class CSS（无属性、无内联），
+    CSS 优先级高于展示属性）；若属性当前受 <style> 块 class CSS 影响，
     也改内联样式（否则写 fill="..." 展示属性会被 class CSS 覆盖，渲染仍不统一）；
     否则改/新增属性形式。"""
     n = 0
@@ -285,26 +386,22 @@ def set_style_attrs(tag, style, css_rules=None):
         if k not in _STYLE_ATTRS or v is None:
             continue
         v = str(v)
-        from_class_only = False
-        if css_rules is not None:
-            if _attr_of(tag, k) is None and _class_css_value(tag, css_rules, k) is not None:
-                from_class_only = True
-        sm = re.search(r'\bstyle="([^"]*)"', tag)
-        if sm and k in _parse_inline_style(sm.group(1)):
-            inline = _parse_inline_style(sm.group(1))
-            inline[k] = v
-            new_style = _serialize_inline_style(inline)
-            tag = tag[:sm.start()] + f'style="{new_style}"' + tag[sm.end():]
-        elif from_class_only:
-            inline = _parse_inline_style(sm.group(1)) if sm else {}
+        from_class = _class_css_value(tag, css_rules, k) is not None
+        sm = _style_field(tag, 'style')
+        target = re.search(r'\sid="([^"]+)"', tag)
+        forced = target and (target.group(1), k) in getattr(css_rules, 'id_priority', ())
+        if forced and not re.search(r'!\s*important\s*$', v, re.I):
+            v += ' !important'
+        inline = _parse_inline_style(sm.group(2)) if sm else {}
+        if k in inline or from_class or forced:
             inline[k] = v
             new_style = _serialize_inline_style(inline)
             if sm:
-                tag = tag[:sm.start()] + f'style="{new_style}"' + tag[sm.end():]
+                tag = tag[:sm.start(2)] + new_style + tag[sm.end(2):]
             else:
                 tag = _insert_attr(tag, f' style="{new_style}"')
         else:
-            m = re.search(r'(?<![\w-])' + k + r'="[^"]*"', tag)
+            m = _style_field(tag, k)
             if m:
                 tag = tag[:m.start()] + f'{k}="{v}"' + tag[m.end():]
             else:
@@ -315,29 +412,26 @@ def set_style_attrs(tag, style, css_rules=None):
 
 def element_identity(attrs):
     """从元素属性里取身份键（id/aria-label/data-name/data-id/name），再退到 class 的 token。"""
-    for a in _ID_ATTRS:
-        m = re.search(rf'\b{a}="([^"]*)"', attrs)
-        if m and m.group(1).strip():
-            return m.group(1).strip().lower()
-    m = re.search(r'\bclass="([^"]*)"', attrs)
-    if m and m.group(1).strip():
-        return m.group(1).strip()  # 保留大小写：.sample 与 .Sample 不可合并
+    fields = _attr_dict(attrs)
+    for a in _ID_ATTRS + ('class',):
+        if fields.get(a, '').strip():
+            return fields[a].strip()
     return None
 
 
-def apply_object_styles(text, object_styles):
+def apply_object_styles(text, object_styles, role_styles=None):
     """把 object_styles {对象身份键: {fill/stroke/stroke-width/...}} 应用到匹配元素。
 
-    匹配：元素的 id/aria-label/data-name/data-id/name 精确相等（不区分大小写），
+    匹配：元素的 id/aria-label/data-name/data-id/name 精确相等（区分大小写），
     或 class 的某一个 token 精确相等。只改样式属性，不动几何/文本/结构。
     这给了 Agent 一个确定性的「同名对象 → 同色」的跨图统一抓手：
     只要各图里同一对象用同一个 id/label 标注，就能强制落到同一颜色。
     """
-    if not object_styles:
-        return text, 0
-    entries = [(str(k).strip().lower(), v) for k, v in object_styles.items()
-               if str(k).strip() and isinstance(v, dict)]
-    if not entries:
+    object_styles = object_styles if isinstance(object_styles, dict) else {}
+    role_styles = role_styles or {}
+    entries = {str(k).strip(): v for k, v in object_styles.items()
+               if str(k).strip() and isinstance(v, dict)}
+    if not entries and not role_styles:
         return text, 0
     css = parse_class_css(text)
     changed = 0
@@ -348,15 +442,17 @@ def apply_object_styles(text, object_styles):
         ident = element_identity(tag)
         if ident is None:
             return tag
-        class_tokens = set()
-        cm = re.search(r'\bclass="([^"]*)"', tag)
-        if cm:
-            class_tokens = {t.strip().lower() for t in cm.group(1).split() if t.strip()}
-        for key, st in entries:
-            if ident == key or key in class_tokens:
-                tag, n = set_style_attrs(tag, st, css)
-                changed += n
-                break
+        fields = _attr_dict(tag)
+        # Exact role and literal ID only. Explicit styles override inferred fill.
+        scoped = role_styles.get(_role_of_tag(tag), {})
+        style = dict(scoped.get(fields.get('id'), {}))
+        # Merge class defaults in SVG order, then override only named properties.
+        for key in fields.get('class', '').split():
+            style.update(entries.get(key, {}))
+        style.update(entries.get(ident, {}))
+        if style:
+            tag, n = set_style_attrs(tag, style, css)
+            changed += n
         return tag
 
     text = re.sub(r'<(?![/!?])([a-zA-Z][a-zA-Z0-9:_-]*)\b[^>]*>', _apply, text)
@@ -421,18 +517,49 @@ def derive_spec(style_obj):
 
 
 # ------------------------------------------------------------------- rendering
-def render_png(svg_path, png_path):
+def browser_png(svg_path, path):
+    import base64
+    from pathlib import Path
+    browser = (shutil.which('chromium') or shutil.which('google-chrome')
+               or shutil.which('chromium-browser')
+               or '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+    page = Path(path).resolve().with_suffix('.html')
+    data = base64.b64encode(Path(svg_path).read_bytes()).decode('ascii')
+    page.write_text("""<!doctype html><body><script>
+    const img=new Image();
+    img.onload=()=>{
+      const c=document.createElement('canvas');
+      c.width=img.naturalWidth; c.height=img.naturalHeight;
+      if (!c.width || !c.height || c.width*c.height>32000000) return;
+      c.getContext('2d').drawImage(img,0,0);
+      document.body.textContent=c.toDataURL('image/png');
+    };
+    img.src='data:image/svg+xml;base64,""" + data + "';</script>", encoding='utf8')
+    proc = subprocess.run([browser, '--headless=new', '--disable-gpu',
+        '--disable-background-networking', '--user-data-dir='+str(page.parent/'profile'),
+        '--virtual-time-budget=2000', '--dump-dom', page.as_uri()],
+        check=True, capture_output=True, timeout=20)
+    encoded = proc.stdout.split(b'<body>data:image/png;base64,', 1)[1].split(b'<', 1)[0]
+    Path(path).write_bytes(base64.b64decode(encoded, validate=True))
+
+
+def render_png(svg_path, png_path, browser=False):
     import tempfile
     from pathlib import Path
     target = Path(png_path)
     target.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        for engine in ('cairosvg', 'rsvg-convert', 'inkscape', 'convert'):
+        engines = ['cairosvg', 'rsvg-convert', 'inkscape', 'convert']
+        if browser:
+            engines.append('browser')
+        for engine in engines:
             path = str(Path(tmp) / (engine + '.png'))
             try:
                 if engine == 'cairosvg':
                     import cairosvg
                     cairosvg.svg2png(url=svg_path, write_to=path)
+                elif engine == 'browser':
+                    browser_png(svg_path, path)
                 elif shutil.which(engine):
                     args = {
                         'rsvg-convert': ['-o', path, svg_path],
@@ -467,7 +594,7 @@ def locate_series_svgs(series_dir):
     return out
 
 
-def read_assets(series_dir):
+def read_assets(series_dir, figure_names=None):
     assets_map_path = os.path.join(series_dir, 'assets_map.json')
     if not os.path.exists(assets_map_path):
         assets_map_path = os.path.join(series_dir, 'asset_map.json')
@@ -483,7 +610,8 @@ def read_assets(series_dir):
             am = None
     asset_names = set()
     for f in sorted(os.listdir(series_dir)):
-        if f.lower().endswith('.svg') and not f.lower().startswith('series_'):
+        if f.lower().endswith('.svg') and (f not in figure_names if figure_names is not None
+                                           else not f.lower().startswith('series_')):
             asset_names.add(f)
     return am, asset_names
 
@@ -495,14 +623,14 @@ _TEXT_RE = re.compile(r'<text\b([^>]*)>(.*?)</text>', re.S)
 
 def _attr_dict(attrs):
     d = {}
-    for m in re.finditer(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"', attrs):
-        d[m.group(1).lower()] = m.group(2)
+    for m in re.finditer(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(["'])(.*?)\2""", attrs, re.S):
+        d[m.group(1).lower()] = m.group(3)
     return d
 
 
 def _num(v):
     try:
-        return float(v)
+        return float(re.sub(r'px$', '', str(v).strip(), flags=re.I))
     except Exception:
         return None
 
@@ -510,17 +638,17 @@ def _num(v):
 def _shape_bbox(tag, a):
     tag = tag.lower()
     if tag == 'rect':
-        x, y, w, h = _num(a.get('x')), _num(a.get('y')), _num(a.get('width')), _num(a.get('height'))
+        x, y, w, h = _num(a.get('x', '0')), _num(a.get('y', '0')), _num(a.get('width')), _num(a.get('height'))
         if None in (x, y, w, h) or w <= 0 or h <= 0:
             return None
         return (x + w / 2, y + h / 2, w, h)
     if tag == 'circle':
-        cx, cy, r = _num(a.get('cx')), _num(a.get('cy')), _num(a.get('r'))
+        cx, cy, r = _num(a.get('cx', '0')), _num(a.get('cy', '0')), _num(a.get('r'))
         if None in (cx, cy, r) or r <= 0:
             return None
         return (cx, cy, 2 * r, 2 * r)
     if tag == 'ellipse':
-        cx, cy, rx, ry = _num(a.get('cx')), _num(a.get('cy')), _num(a.get('rx')), _num(a.get('ry'))
+        cx, cy, rx, ry = _num(a.get('cx', '0')), _num(a.get('cy', '0')), _num(a.get('rx')), _num(a.get('ry'))
         if None in (cx, cy, rx, ry) or rx <= 0 or ry <= 0:
             return None
         return (cx, cy, 2 * rx, 2 * ry)
@@ -531,19 +659,41 @@ def _extract_asset_inner(asset_text):
     m = re.search(r'<svg\b[^>]*>', asset_text)
     if not m:
         return None, None, None
-    end = asset_text.find('</svg>', m.end())
+    end = asset_text.rfind('</svg>', m.end())
     if end < 0:
         return None, None, None
     inner = asset_text[m.end():end].strip()
     if not inner:
         return None, None, None
-    vb = re.search(r'viewBox="([^"]*)"', m.group(0))
+    # Keep the asset's local context inside the placement transform.
+    from xml.etree import ElementTree
+    from xml.sax.saxutils import quoteattr
+    try:
+        root = ElementTree.fromstring(m.group(0)[:-1] + '/>').attrib
+    except ElementTree.ParseError:
+        root = {}
+        for am in re.finditer(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(["'])(.*?)\2""", m.group(0)):
+            root.setdefault(am.group(1).lower(), am.group(3))
+    # Composite opacity once across all children. Inline declarations win.
+    root.update(_parse_inline_style(root.get('style', '')))
+    # An independent SVG starts with solid strokes even inside a dashed host.
+    root.setdefault('stroke-dasharray', 'none')
+    attrs = ' '.join(k + '=' + quoteattr(root[k]) for k in
+                     ('fill', 'visibility', 'transform', 'stroke', 'stroke-width',
+                      'opacity', 'fill-opacity', 'stroke-opacity', 'color',
+                      'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray') if k in root)
+    if attrs:
+        inner = f'<g {attrs}>{inner}</g>'
+    vb = re.search(r"""(?<![\w-])viewBox\s*=\s*(?:"([^"]*)"|'([^']*)')""", m.group(0))
     aw = ah = None
     if vb:
         try:
-            parts = [float(p) for p in vb.group(1).split()]
-            if len(parts) >= 4:
+            raw_vb = vb.group(1) if vb.group(1) is not None else vb.group(2)
+            parts = [float(p) for p in raw_vb.replace(',', ' ').split()]
+            if len(parts) == 4:
                 aw, ah = parts[2], parts[3]
+                if parts[0] or parts[1]:
+                    inner = '<g transform="translate(%g %g)">%s</g>' % (-parts[0], -parts[1], inner)
         except Exception:
             aw = ah = None
     return inner, aw, ah
@@ -573,7 +723,11 @@ def _normalize_asset_map(am, asset_names):
         elif va and not ka:
             pairs.append((va, str(k).strip()))
         elif ka and va:
-            pairs.append((ka, str(v).strip()))
+            left, right = str(k).strip(), str(v).strip()
+            if right.endswith('.svg') and not left.endswith('.svg'):
+                pairs.append((va, left))
+            else:
+                pairs.append((ka, right))
 
     if isinstance(am, dict):
         src = am
@@ -597,13 +751,10 @@ def _normalize_asset_map(am, asset_names):
 
 
 def _tag_ident(attrs):
-    for a in _ID_ATTRS:
-        m = re.search(rf'\b{a}="([^"]*)"', attrs)
-        if m and m.group(1).strip():
-            return m.group(1).strip().lower()
-    m = re.search(r'\bclass="([^"]*)"', attrs)
-    if m and m.group(1).strip():
-        return m.group(1).strip().lower()
+    for key in _ID_ATTRS + ('class',):
+        value = attrs.get(key, '').strip()
+        if value:
+            return value
     return None
 
 
@@ -634,8 +785,8 @@ def embed_assets(figures, series_dir, am, asset_names, report):
         return figures, embed_log
     pairs = _normalize_asset_map(am, asset_names)
     assets_cache = {}
-    for asset_name in sorted(os.listdir(series_dir)):
-        if asset_name.lower().endswith('.svg') and not asset_name.lower().startswith('series_'):
+    for asset_name in sorted(asset_names):
+        if asset_name.lower().endswith('.svg'):
             p = os.path.join(series_dir, asset_name)
             try:
                 inner, aw, ah = _extract_asset_inner(read_text(p))
@@ -644,31 +795,95 @@ def embed_assets(figures, series_dir, am, asset_names, report):
             except Exception:
                 pass
 
-    def embed_one(fig_text, asset_name, target_id):
+    def drawing_offsets(source, target):
+        # Expat reports byte offsets, while regex spans index Unicode characters.
+        from xml.parsers import expat
+        parser = expat.ParserCreate()
+        protected = {'defs', 'clipPath', 'mask', 'pattern', 'marker', 'symbol',
+                     'filter', 'metadata', 'foreignObject', 'style', 'script'}
+        stack = [False]
+        offsets = set()
+        groups = {}
+        parents = [None]
+        raw = source.encode('utf-8')
+        last = pos = 0
+
+        def start(name, attrs):
+            nonlocal last, pos
+            stack.append(stack[-1] or name.split(':')[-1] in protected or 'data-asset' in attrs)
+            if not stack[-1]:
+                index = parser.CurrentByteIndex
+                pos += len(raw[last:index].decode('utf-8'))
+                last = index
+                offsets.add(pos)
+                if parents[-1] in groups:
+                    groups[parents[-1]].append(pos)
+                if name == 'g' and _tag_ident(attrs) == target:
+                    groups[pos] = []
+            parents.append(None if stack[-1] else pos)
+
+        def end(name):
+            parents.pop()
+            stack.pop()
+
+        parser.StartElementHandler = start
+        parser.EndElementHandler = end
+        parser.Parse(source, True)
+        return offsets, groups
+
+    def locate_all(fig_text, asset_name, target_id):
         info = assets_cache.get(asset_name)
         if info is None or target_id is None:
-            return fig_text, None
-        target = target_id.strip().lower()
-        replacement = None
+            return [], None
+        target = target_id.strip()
+        slots = []
+        eligible, groups = drawing_offsets(fig_text, target)
         # 1) 精确 id/class 匹配到叶形状
         for m in _SHAPE_RE.finditer(fig_text):
+            if m.start() not in eligible:
+                continue
             a = _attr_dict(m.group(2))
-            if (_tag_ident(m.group(2)) or '').lower() == target:
+            if _tag_ident(a) == target:
                 bbox = _shape_bbox(m.group(1), a)
                 if bbox:
-                    replacement = (m.start(), m.end(), m.group(0), bbox)
-                    break
+                    slots.append((m.start(), m.end(), m.group(0), bbox))
+        # A named group may identify one anonymous drawable. Explicitly
+        # named children are already handled above and must not be counted twice.
+        ambiguous = 0
+        for children in groups.values():
+            m = _SHAPE_RE.match(fig_text, children[0]) if len(children) == 1 else None
+            if m:
+                attrs = _attr_dict(m.group(2))
+                ident = _tag_ident(attrs)
+                bbox = _shape_bbox(m.group(1), attrs)
+                if bbox and ident == target:
+                    continue
+                if bbox and not ident:
+                    slots.append((m.start(), m.end(), m.group(), bbox))
+                    continue
+            ambiguous += 1
+        if slots or groups:
+            issue = None
+            if ambiguous:
+                issue = {'status': 'unlocated', 'detail': f'ambiguous group placeholder x{ambiguous}'}
+            return sorted(slots), issue
+        replacement = None
         # 2) text 标注 -> 前最近的叶形状
         if replacement is None:
             text_positions = []
             for m in _TEXT_RE.finditer(fig_text):
-                label = _text_inner(m.group(2)).lower()
+                if m.start() not in eligible:
+                    continue
+                label = _text_inner(m.group(2))
                 if label == target:
                     text_positions.append(m.start())
             if text_positions:
                 nearest = None
                 for sm in _SHAPE_RE.finditer(fig_text):
-                    if sm.end() >= text_positions[0]:
+                    if sm.start() not in eligible:
+                        continue
+                    # Match.end() is exclusive, including in minified SVG.
+                    if sm.end() > text_positions[0]:
                         break
                     a = _attr_dict(sm.group(2))
                     bbox = _shape_bbox(sm.group(1), a)
@@ -677,7 +892,11 @@ def embed_assets(figures, series_dir, am, asset_names, report):
                 if nearest:
                     replacement = nearest
         if replacement is None:
-            return fig_text, {'status': 'unlocated', 'detail': 'target identifier not matched reliably'}
+            return [], {'status': 'unlocated', 'detail': 'target identifier not matched reliably'}
+        return [replacement], None
+
+    def place(fig_text, asset_name, replacement):
+        info = assets_cache[asset_name]
         s, e, _, (cx, cy, w, h) = replacement
         aw, ah = info['aw'], info['ah']
         if not aw or not ah or aw <= 0 or ah <= 0:
@@ -687,15 +906,34 @@ def embed_assets(figures, series_dir, am, asset_names, report):
         ty = cy - ah * scale / 2
         wrapper = ('<g data-asset="%s" transform="translate(%g %g) scale(%g)">%s</g>'
                    % (asset_name, tx, ty, scale, scope_asset_ids(info['inner'], fig_text)))
+        # Preserve host references and apply placement outside the asset fit.
+        host = replacement[2]
+        metadata = ''
+        if not host.rstrip().endswith('/>'):
+            # Keep plain accessible labels on the host, outside the fit transform.
+            label = r"""<(title|desc)(?:\s+[^<>]*?)?>[^<]*</\2\s*>"""
+            close = re.match(r'\s*((?:' + label + r'\s*)*)</' +
+                             re.escape(host[1:].split()[0]) + r'\s*>', fig_text[e:])
+            if not close:
+                return fig_text, {'status': 'skipped', 'detail': 'nonempty placeholder'}
+            metadata = close.group(1)
+            e += close.end()
+        outer = re.findall(r"""\s(?:id|transform|clip-path|mask|opacity)\s*=\s*(?:"[^"]*"|'[^']*')""", host)
+        if outer or metadata:
+            wrapper = '<g' + ''.join(outer) + '>' + metadata + wrapper + '</g>'
         return fig_text[:s] + wrapper + fig_text[e:], {
             'status': 'embedded',
             'detail': 'replaced %s with asset %s at (%.1f,%.1f)' % (replacement[2][:16], asset_name, cx, cy)}
 
     for asset_name, target_id in pairs:
         for fname in figures:
-            fig_text, res = embed_one(figures[fname], asset_name, target_id)
-            figures[fname] = fig_text
-            if res:
+            slots, issue = locate_all(figures[fname], asset_name, target_id)
+            results = [issue] if issue else []
+            # Offsets refer to the original markup. Keep the log in document order.
+            for slot in reversed(slots):
+                figures[fname], res = place(figures[fname], asset_name, slot)
+                results.append(res)
+            for res in reversed(results):
                 res['asset'] = asset_name
                 res['target'] = target_id
                 res['figure'] = fname
@@ -732,6 +970,7 @@ def parse_class_css(text):
     - 逗号分组选择器展开到每个 class token（.a, .b { ... } 同时作用于 a 与 b）；
     - 记录声明源序，供同一元素命中多个 class 时按后声明覆盖先声明。"""
     rules = _ClassCss()
+    rules.id_priority = set()
     seq = 0
     for block in _STYLE_RE.findall(text):
         for m in _SELECTOR_RULE_RE.finditer(block):
@@ -746,6 +985,9 @@ def parse_class_css(text):
                 continue
             for sel in m.group(1).split(','):
                 sel = sel.strip()
+                if re.fullmatch(r'#[A-Za-z_][\w-]*', sel):
+                    rules.id_priority.update((sel[1:], k) for k, val in props.items()
+                                             if re.search(r'!\s*important\s*$', val, re.I))
                 cm = re.fullmatch(r'\.([A-Za-z_][\w-]*)', sel)
                 if not cm:
                     continue
@@ -780,20 +1022,17 @@ def _class_css_value(attrs, css_rules, name):
 
 
 def _attr_of(attrs, name, css_rules=None):
-    """读样式属性：先属性形式 name="..."（负向断言避免 stroke 误配 stroke-width），
-    再内联 style="name:...;"，最后退到 <style> 块 class 规则。这样属性/内联样式/class CSS
-    三种写法都能被统一命中。"""
-    m = re.search(r'(?<![\w-])' + name + r'="([^"]*)"', attrs)
-    if m:
-        return m.group(1)
-    sm = re.search(r'\bstyle="([^"]*)"', attrs)
+    """普通声明按内联、类规则、展示属性的顺序取值。"""
+    sm = _style_field(attrs, 'style')
     if sm:
-        for part in sm.group(1).split(';'):
-            if ':' in part:
-                k, _, v = part.partition(':')
-                if k.strip().lower() == name:
-                    return v.strip()
-    return _class_css_value(attrs, css_rules, name)
+        inline = _parse_inline_style(sm.group(2))
+        if name in inline:
+            return inline[name]
+    value = _class_css_value(attrs, css_rules, name)
+    if value is not None:
+        return value
+    m = _style_field(attrs, name)
+    return m.group(2) if m else None
 
 
 _TAG_TOKEN_RE = re.compile(
@@ -861,6 +1100,23 @@ def _text_inner(inner_html):
     return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', inner_html)).strip()
 
 
+def _paint_key(value):
+    return paint_parts(value) if is_color(value) else (value, None)
+
+
+def _protected_paint(value):
+    # A hollow marker or paint server is not a competing solid colour.
+    return bool(value and re.match(r'^(?:none$|url\s*\()', value.strip(), re.I))
+
+
+def _vote_paint(values, palette):
+    import collections
+    # Count equivalent pigments together, retaining the first original spelling.
+    pool = [v for v in values if _paint_key(v) in palette] or values
+    winner = collections.Counter(map(_paint_key, pool)).most_common(1)[0][0]
+    return next(v for v in pool if _paint_key(v) == winner)
+
+
 def _norm(v):
     if v is None:
         return ''
@@ -907,6 +1163,23 @@ def _font_px(value):
     return float(m.group(1)) if m else None
 
 
+def _role_of_tag(tag):
+    """元素自身 data-series-role 精确原文；缺省返回 None（不折叠大小写、不读 aria-label）。"""
+    m = re.search(r"""\sdata-series-role\s*=\s*(["'])(.*?)\1""", tag)
+    return m.group(2) if m else None
+
+
+def _role_groups(flat, tag_of, min_figures=2):
+    """按元素自身 data-series-role 精确值分组；默认返回跨 ≥2 张图的分组。"""
+    groups = {}
+    for fname, rec in flat:
+        groups.setdefault(_role_of_tag(tag_of(rec)), []).append((fname, rec))
+    for group in groups.values():
+        if len({fname for fname, _ in group}) < min_figures:
+            continue
+        yield group
+
+
 def unify_labeled_styles(figures, spec, warnings=None):
     """跨图「同一标注 → 同一对象/文本样式」的确定性统一，覆盖：
       - 形状 fill / stroke（跨图异色归一到同一色，修复「对象在 A 图红、B 图紫」以及
@@ -949,7 +1222,7 @@ def unify_labeled_styles(figures, spec, warnings=None):
 
     obj_styles = spec.get("object_styles") or {}
     palette = spec.get("palette") or []
-    pal_norm = {normalize_color(c) for c in palette if is_color(c)}
+    pal_norm = {_paint_key(c) for c in palette if is_color(c)}
     global_ff = spec.get("font_family")
 
     enlargements = {}
@@ -960,15 +1233,19 @@ def unify_labeled_styles(figures, spec, warnings=None):
         return collections.Counter(items).most_common(1)[0][0]
 
     def canon_color(vals, label, obj_attr=None):
+        if obj_attr and any(map(_protected_paint, vals)):
+            return None
         vals = [v for v in vals if v is not None and str(v).lower() != 'none']
         if not vals:
             return None
         if obj_attr:
-            obj = obj_styles.get(label) or obj_styles.get(label.lower())
+            obj = obj_styles.get(label)
             if isinstance(obj, dict) and is_color(obj.get(obj_attr)):
                 return obj[obj_attr]
-        in_pal = [v for v in vals if normalize_color(v) in pal_norm]
-        return most_common(in_pal) if in_pal else most_common(vals)
+        # Different opacity levels may encode data. Do not vote them away.
+        if len({paint_parts(v)[1] for v in vals}) > 1:
+            return None
+        return _vote_paint(vals, pal_norm)
 
     def text_open_tag(tm):
         return '<text' + tm.group(1) + '>'
@@ -980,108 +1257,138 @@ def unify_labeled_styles(figures, spec, warnings=None):
         ent['style'][attr] = val
 
     for label, byfig in label_occ.items():
-        if len(byfig) < 2:
-            continue
-        flat = [(fname, v) for fname, lst in byfig.items() for v in lst]
-
-        # --- 形状 fill ---
-        fills = [v['shape'][1] for _, v in flat]
-        if len({_norm(f) for f in fills}) >= 2:
-            canon = canon_color(fills, label, 'fill')
-            if canon:
-                for fname, v in flat:
-                    sm, f, st, ss, se = v['shape']
-                    if _norm(f) != _norm(canon):
-                        queue(fname, ss, se, sm.group(0), 'fill', canon)
-
-        # --- 形状 stroke ---
-        strokes = [v['shape'][2] for _, v in flat]
-        if len({_norm(s) for s in strokes}) >= 2:
-            canon = canon_color(strokes, label, 'stroke')
-            if canon:
-                for fname, v in flat:
-                    sm, f, st, ss, se = v['shape']
-                    if _norm(st) != _norm(canon):
-                        queue(fname, ss, se, sm.group(0), 'stroke', canon)
-
-        # --- 文本 font-size（按视口缩放折算显示字号） ---
-        items = flat
-        sizes = [_attr_of(v['text'][0].group(1), 'font-size', css_by_fig[fname]) for fname, v in items]
-        raw_px = [_font_px(s) for s in sizes]
-        scales = [_viewport_scale(figures[fname]) for fname, _ in items]
-        displays = [r * s if r is not None else None for r, s in zip(raw_px, scales)]
-        if all(d is not None for d in displays):
-            disp_keys = [round(d, 6) for d in displays]
-            if len(set(disp_keys)) >= 2:
-                canon_disp = most_common(disp_keys)
-                for (fname, v), disp, sc in zip(items, disp_keys, scales):
-                    if disp == canon_disp:
+        flat_all = [(fname, v) for fname, lst in byfig.items() for v in lst]
+        # 按形状自身的 data-series-role 精确值分组：同 ID/同名跨角色不互改样式；
+        # 缺省 role 自成一组，保留无 role 的 v8 行为。
+        for flat in _role_groups(flat_all, lambda rec: rec['shape'][0].group(0), 1):
+            # A shared caption does not imply a shared scientific identity.
+            # Keep typography common, but vote on paint only within each identity.
+            identities = {}
+            for fname, rec in flat:
+                tag = rec['shape'][0].group(0)
+                ident = element_identity(tag)
+                fields = _attr_dict(tag)
+                link = fields.get('data-id', '').strip()
+                if link:
+                    # Link across document-local IDs only for unconfigured objects.
+                    scoped = (spec.get('role_styles') or {}).get(_role_of_tag(tag), {})
+                    keys = [ident, *fields.get('class', '').split()]
+                    if fields.get('id') not in scoped and not any(k in obj_styles for k in keys):
+                        ident = ('data-id', link)
+                identities.setdefault(ident, []).append((fname, rec))
+            for ident, members in identities.items():
+                count = len({name for name, _ in members})
+                key = None
+                if isinstance(ident, tuple) and count == len(members) and label not in obj_styles:
+                    role = _role_of_tag(members[0][1]['shape'][0].group(0))
+                    key = json.dumps([label, role, ident[1]], ensure_ascii=False)
+                for index, attr in ((1, 'fill'), (2, 'stroke')):
+                    values = [rec['shape'][index] for _, rec in members]
+                    field = 'linked_fills' if attr == 'fill' else 'linked_strokes'
+                    # A missing or disabled stroke is intentional, not a colour vote.
+                    if key and attr == 'stroke' and not all(map(is_color, values)):
                         continue
-                    target_raw = canon_disp / sc if sc else canon_disp
-                    target_str = f'{target_raw:g}'
-                    tm, ts, te = v['text']
-                    cur = _font_px(_attr_of(tm.group(1), 'font-size', css_by_fig[fname]))
-                    if cur is not None and abs(cur - target_raw) < 1e-9:
+                    saved = (spec.get(field) or {}).get(key) if key else None
+                    if is_color(saved) and all(is_color(v) and paint_parts(v)[1] == paint_parts(saved)[1] for v in values):
+                        canon = saved
+                    elif count < 2:
                         continue
-                    tag = text_open_tag(tm)
-                    if cur and target_raw > cur:
-                        enlargements[fname, ts] = tm.group(2)
-                    queue(fname, ts, ts + len(tag), tag, 'font-size', target_str)
-        elif len({_norm(s) for s in sizes}) >= 2:
-            canon = most_common([s for s in sizes if s])
-            if canon:
-                for fname, v in items:
-                    tm, ts, te = v['text']
-                    if _norm(_attr_of(tm.group(1), 'font-size')) != _norm(canon):
+                    elif len({_norm(v) for v in values}) < 2:
+                        # An unchanged series still supplies a reusable reference.
+                        if key and all(map(is_color, values)):
+                            spec.setdefault(field, {}).setdefault(key, values[0])
+                        continue
+                    else:
+                        canon = canon_color(values, label, attr)
+                        if (key and all(map(is_color, values)) and is_color(canon)
+                                and sum(_paint_key(v) == _paint_key(canon) for v in values) > count / 2):
+                            spec.setdefault(field, {}).setdefault(key, canon)
+                    if canon:
+                        for fname, rec in members:
+                            shape = rec['shape']
+                            if _norm(shape[index]) != _norm(canon):
+                                queue(fname, shape[3], shape[4], shape[0].group(0), attr, canon)
+
+            if len({name for name, _ in flat}) < 2:
+                continue
+            # --- 文本 font-size（按视口缩放折算显示字号） ---
+            items = flat
+            sizes = [_attr_of(v['text'][0].group(1), 'font-size', css_by_fig[fname]) for fname, v in items]
+            raw_px = [_font_px(s) for s in sizes]
+            scales = [_viewport_scale(figures[fname]) for fname, _ in items]
+            displays = [r * s if r is not None else None for r, s in zip(raw_px, scales)]
+            if all(d is not None for d in displays):
+                disp_keys = [round(d, 6) for d in displays]
+                if len(set(disp_keys)) >= 2:
+                    canon_disp = most_common(disp_keys)
+                    for (fname, v), disp, sc in zip(items, disp_keys, scales):
+                        if disp == canon_disp:
+                            continue
+                        target_raw = canon_disp / sc if sc else canon_disp
+                        target_str = f'{target_raw:g}'
+                        tm, ts, te = v['text']
+                        cur = _font_px(_attr_of(tm.group(1), 'font-size', css_by_fig[fname]))
+                        if cur is not None and abs(cur - target_raw) < 1e-9:
+                            continue
                         tag = text_open_tag(tm)
-                        queue(fname, ts, ts + len(tag), tag, 'font-size', canon)
+                        if cur and target_raw > cur:
+                            enlargements[fname, ts] = tm.group(2)
+                        queue(fname, ts, ts + len(tag), tag, 'font-size', target_str)
+            elif len({_norm(s) for s in sizes}) >= 2:
+                canon = most_common([s for s in sizes if s])
+                if canon:
+                    for fname, v in items:
+                        tm, ts, te = v['text']
+                        if _norm(_attr_of(tm.group(1), 'font-size')) != _norm(canon):
+                            tag = text_open_tag(tm)
+                            queue(fname, ts, ts + len(tag), tag, 'font-size', canon)
 
-        # --- 文本 font-family（仅当无全局字体时，避免与全局 typography 冲突） ---
-        if not global_ff:
-            fams = [_attr_of(v['text'][0].group(1), 'font-family', css_by_fig[fname]) for fname, v in flat]
-            if len({_norm(s) for s in fams}) >= 2:
-                canon = most_common([s for s in fams if s])
+            # --- 文本 font-family（仅当无全局字体时，避免与全局 typography 冲突） ---
+            if not global_ff:
+                fams = [_attr_of(v['text'][0].group(1), 'font-family', css_by_fig[fname]) for fname, v in flat]
+                if len({_norm(s) for s in fams}) >= 2:
+                    canon = most_common([s for s in fams if s])
+                    if canon:
+                        for fname, v in flat:
+                            tm, ts, te = v['text']
+                            if _norm(_attr_of(tm.group(1), 'font-family')) != _norm(canon):
+                                tag = text_open_tag(tm)
+                                queue(fname, ts, ts + len(tag), tag, 'font-family', canon)
+
+            # --- 文本 fill ---
+            tfills = [_attr_of(v['text'][0].group(1), 'fill', css_by_fig[fname]) for fname, v in flat]
+            if len({_norm(s) for s in tfills}) >= 2:
+                canon = canon_color(tfills, label, None)
                 if canon:
                     for fname, v in flat:
                         tm, ts, te = v['text']
-                        if _norm(_attr_of(tm.group(1), 'font-family')) != _norm(canon):
+                        if _norm(_attr_of(tm.group(1), 'fill')) != _norm(canon):
                             tag = text_open_tag(tm)
-                            queue(fname, ts, ts + len(tag), tag, 'font-family', canon)
+                            queue(fname, ts, ts + len(tag), tag, 'fill', canon)
 
-        # --- 文本 fill ---
-        tfills = [_attr_of(v['text'][0].group(1), 'fill', css_by_fig[fname]) for fname, v in flat]
-        if len({_norm(s) for s in tfills}) >= 2:
-            canon = canon_color(tfills, label, None)
-            if canon:
-                for fname, v in flat:
-                    tm, ts, te = v['text']
-                    if _norm(_attr_of(tm.group(1), 'fill')) != _norm(canon):
-                        tag = text_open_tag(tm)
-                        queue(fname, ts, ts + len(tag), tag, 'fill', canon)
+            # --- 形状 stroke-width（仅当 style.json 无全局 stroke_width 时按多数值统一，否则交给全局 typography） ---
+            if not spec.get("stroke_width"):
+                sws = [_effective_style(v['shape'][0], chains_by_fig[fname], css_by_fig[fname], 'stroke-width')
+                       for fname, v in flat]
+                if len({_norm(s) for s in sws}) >= 2:
+                    canon = most_common([s for s in sws if s])
+                    if canon:
+                        for fname, v in flat:
+                            sm, f, st, ss, se = v['shape']
+                            if _norm(_effective_style(sm, chains_by_fig[fname], css_by_fig[fname], 'stroke-width')) != _norm(canon):
+                                queue(fname, ss, se, sm.group(0), 'stroke-width', canon)
 
-        # --- 形状 stroke-width（仅当 style.json 无全局 stroke_width 时按多数值统一，否则交给全局 typography） ---
-        if not spec.get("stroke_width"):
-            sws = [_effective_style(v['shape'][0], chains_by_fig[fname], css_by_fig[fname], 'stroke-width')
-                   for fname, v in flat]
-            if len({_norm(s) for s in sws}) >= 2:
-                canon = most_common([s for s in sws if s])
-                if canon:
-                    for fname, v in flat:
-                        sm, f, st, ss, se = v['shape']
-                        if _norm(_effective_style(sm, chains_by_fig[fname], css_by_fig[fname], 'stroke-width')) != _norm(canon):
-                            queue(fname, ss, se, sm.group(0), 'stroke-width', canon)
-
-        # --- 形状 stroke-dasharray（仅当 style.json 无全局 dash 时按多数值统一） ---
-        if not spec.get("stroke_dasharray"):
-            dashes = [_effective_style(v['shape'][0], chains_by_fig[fname], css_by_fig[fname], 'stroke-dasharray')
-                      for fname, v in flat]
-            if len({_norm(s) for s in dashes}) >= 2:
-                canon = most_common([s for s in dashes if s])
-                if canon:
-                    for fname, v in flat:
-                        sm, f, st, ss, se = v['shape']
-                        if _norm(_effective_style(sm, chains_by_fig[fname], css_by_fig[fname], 'stroke-dasharray')) != _norm(canon):
-                            queue(fname, ss, se, sm.group(0), 'stroke-dasharray', canon)
+            # --- 形状 stroke-dasharray（仅当 style.json 无全局 dash 时按多数值统一） ---
+            if not spec.get("stroke_dasharray"):
+                dashes = [_effective_style(v['shape'][0], chains_by_fig[fname], css_by_fig[fname], 'stroke-dasharray')
+                          for fname, v in flat]
+                if len({_norm(s) for s in dashes}) >= 2:
+                    canon = most_common([s for s in dashes if s])
+                    if canon:
+                        for fname, v in flat:
+                            sm, f, st, ss, se = v['shape']
+                            if _norm(_effective_style(sm, chains_by_fig[fname], css_by_fig[fname], 'stroke-dasharray')) != _norm(canon):
+                                queue(fname, ss, se, sm.group(0), 'stroke-dasharray', canon)
 
     # 每个元素只出一条合并编辑，再按图、按位置倒序应用（避免位移）
     edits = []
@@ -1137,7 +1444,7 @@ def unify_id_styles(figures, spec):
 
     obj_styles = spec.get("object_styles") or {}
     palette = spec.get("palette") or []
-    pal_norm = {normalize_color(c) for c in palette if is_color(c)}
+    pal_norm = {_paint_key(c) for c in palette if is_color(c)}
     global_sw = spec.get("stroke_width")
     global_dash = spec.get("stroke_dasharray")
 
@@ -1148,14 +1455,18 @@ def unify_id_styles(figures, spec):
         return collections.Counter(items).most_common(1)[0][0]
 
     def canon_color(vals, key, attr):
+        if any(map(_protected_paint, vals)):
+            return None
         vals = [v for v in vals if v is not None and str(v).lower() != 'none']
         if not vals:
             return None
-        obj = obj_styles.get(key) or obj_styles.get(key.lower())
+        obj = obj_styles.get(key)
         if isinstance(obj, dict) and is_color(obj.get(attr)):
             return obj[attr]
-        in_pal = [v for v in vals if normalize_color(v) in pal_norm]
-        return most_common(in_pal) if in_pal else most_common(vals)
+        # Different opacity levels may encode data. Do not vote them away.
+        if len({paint_parts(v)[1] for v in vals}) > 1:
+            return None
+        return _vote_paint(vals, pal_norm)
 
     def queue(fname, ss, se, token, attr, val):
         key = (fname, ss, se)
@@ -1165,37 +1476,81 @@ def unify_id_styles(figures, spec):
     for ident, byfig in occ.items():
         if len(byfig) < 2:
             continue
-        flat = [(fname, rec) for fname, recs in byfig.items() for rec in recs]
-        fills = [v[3] for _, v in flat]
-        if len({_norm(f) for f in fills}) >= 2:
-            canon = canon_color(fills, ident, 'fill')
-            if canon:
-                for fname, v in flat:
-                    if _norm(v[3]) != _norm(canon):
-                        queue(fname, v[0], v[1], v[2], 'fill', canon)
-        strokes = [v[4] for _, v in flat]
-        if len({_norm(s) for s in strokes}) >= 2:
-            canon = canon_color(strokes, ident, 'stroke')
-            if canon:
-                for fname, v in flat:
-                    if _norm(v[4]) != _norm(canon):
-                        queue(fname, v[0], v[1], v[2], 'stroke', canon)
-        if global_sw is None:
-            sws = [v[5] for _, v in flat]
-            if len({_norm(s) for s in sws}) >= 2:
-                canon = most_common([s for s in sws if s])
+        flat_all = [(fname, rec) for fname, recs in byfig.items() for rec in recs]
+        role_count = len({_role_of_tag(rec[2]) for _, rec in flat_all})
+        # A role can occur in just one panel. Learn only unambiguous contrasts.
+        if global_dash is None and role_count > 1 and len(flat_all) == len(byfig):
+            patterns = {}
+            ids = set()
+            for _, rec in flat_all:
+                role = _role_of_tag(rec[2])
+                match = re.search(r'\sid="([^"]+)"', rec[2])
+                if not role or not match or not rec[6]:
+                    break
+                ids.add(match[1])
+                if patterns.setdefault(role, rec[6]) != rec[6]:
+                    break
+            else:
+                if len(ids) == 1 and len(set(patterns.values())) > 1:
+                    key = ids.pop()
+                    for role, dash in patterns.items():
+                        scoped = spec.setdefault("role_styles", {}).setdefault(role, {})
+                        scoped.setdefault(key, {}).setdefault("stroke-dasharray", dash)
+        # 按元素自身 data-series-role 精确值分组：同 ID 跨角色不互改 fill/stroke/线宽/虚实线；
+        # 缺省 role 自成一组，保留无 role 的 v8 行为。
+        for flat in _role_groups(flat_all, lambda rec: rec[2]):
+            fills = [v[3] for _, v in flat]
+            if len({_norm(f) for f in fills}) >= 2:
+                canon = canon_color(fills, ident, 'fill')
                 if canon:
                     for fname, v in flat:
-                        if _norm(v[5]) != _norm(canon):
-                            queue(fname, v[0], v[1], v[2], 'stroke-width', canon)
-        if global_dash is None:
-            dashes = [v[6] for _, v in flat]
-            if len({_norm(s) for s in dashes}) >= 2:
-                canon = most_common([s for s in dashes if s])
+                        if _norm(v[3]) != _norm(canon):
+                            queue(fname, v[0], v[1], v[2], 'fill', canon)
+                    # Persist only unambiguous, repeated stable IDs with a real majority;
+                    # never export a generic ID for a mixed-role batch.
+                    if ((role_count == 1 or _role_of_tag(flat[0][1][2]) is not None)
+                            and isinstance(obj_styles, dict) and is_color(canon)
+                            and sum(_paint_key(f) == _paint_key(canon) for f in fills) > len(flat) / 2
+                            and len(flat) == len({fname for fname, _ in flat})
+                            and all(re.search(r'\sid="' + re.escape(ident) + '"', rec[2])
+                                    for _, rec in flat)):
+                        role = _role_of_tag(flat[0][1][2])
+                        if role is not None:
+                            ids = {re.search(r'\sid="([^"]+)"', rec[2])[1] for _, rec in flat}
+                            if len(ids) == 1:
+                                by_id = spec.setdefault("role_styles", {}).setdefault(role, {})
+                                by_id.setdefault(ids.pop(), {}).setdefault("fill", canon)
+                            styles = None
+                        else:
+                            styles = spec.setdefault("object_styles", {})
+                        if isinstance(styles, dict):
+                            key = ident
+                            entry = styles.setdefault(key, {})
+                            if isinstance(entry, dict):
+                                entry.setdefault("fill", canon)
+            strokes = [v[4] for _, v in flat]
+            if len({_norm(s) for s in strokes}) >= 2:
+                canon = canon_color(strokes, ident, 'stroke')
                 if canon:
                     for fname, v in flat:
-                        if _norm(v[6]) != _norm(canon):
-                            queue(fname, v[0], v[1], v[2], 'stroke-dasharray', canon)
+                        if _norm(v[4]) != _norm(canon):
+                            queue(fname, v[0], v[1], v[2], 'stroke', canon)
+            if global_sw is None:
+                sws = [v[5] for _, v in flat]
+                if len({_norm(s) for s in sws}) >= 2:
+                    canon = most_common([s for s in sws if s])
+                    if canon:
+                        for fname, v in flat:
+                            if _norm(v[5]) != _norm(canon):
+                                queue(fname, v[0], v[1], v[2], 'stroke-width', canon)
+            if global_dash is None:
+                dashes = [v[6] for _, v in flat]
+                if len({_norm(s) for s in dashes}) >= 2:
+                    canon = most_common([s for s in dashes if s])
+                    if canon:
+                        for fname, v in flat:
+                            if _norm(v[6]) != _norm(canon):
+                                queue(fname, v[0], v[1], v[2], 'stroke-dasharray', canon)
 
     edits = []
     for (fname, ss, se), ent in pending.items():
@@ -1240,6 +1595,8 @@ _KNOWN_FIELD_ALIASES = {
 
 def contract_fields(contract):
     """从 output_contract 里提取字段名列表（兼容 dict:{name:type} 与 JSON-Schema properties）。"""
+    if isinstance(contract, list):
+        return [name for name in contract if isinstance(name, str)]
     if not isinstance(contract, dict):
         return []
     if isinstance(contract.get('properties'), dict):
@@ -1284,6 +1641,15 @@ def build_result_json(case_id, contract, result_fields, asset_map_out, spec, pro
         val = result_fields.get(key)
         if val is None:
             val = derived.get(key)
+        listed = isinstance(contract, list)
+        schema = {} if listed else contract.get('properties', contract)
+        declaration = schema.get(fname) if isinstance(schema, dict) else None
+        kind = declaration.get('type') if isinstance(declaration, dict) else declaration
+        if fname.lower() == 'figures':
+            val = svg_files
+        if key in ('style_config', 'asset_map') and (listed or kind in ('string', 'path', 'filename')):
+            path = key + '.json'
+            val = path if path in produced else None
         if val is not None:
             res[fname] = val
         else:
@@ -1408,11 +1774,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--case', required=True)
     ap.add_argument('--task', default=None)
+    ap.add_argument('--require-png', action='store_true', help='任务要求每张图提供 PNG')
     ap.add_argument('--series', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--work', required=True)
     ap.add_argument('--spec', default=None)
+    ap.add_argument('--figures', nargs='+', help='本批全部图稿的文件名，不含素材。其余 SVG 视作候选素材')
     args = ap.parse_args()
+    if args.spec and not os.path.isfile(args.spec):
+        ap.error('指定的样式配置不存在: ' + args.spec)
+    if args.figures:
+        available = set(os.listdir(args.series))
+        stems = set()
+        for name in args.figures:
+            stem, ext = os.path.splitext(name)
+            if (name not in available or ext.lower() != '.svg'
+                    or not os.path.isfile(os.path.join(args.series, name))):
+                ap.error('图稿必须是系列目录中的 SVG 文件名: ' + name)
+            if stem in stems:
+                ap.error('图稿或预览文件名重复: ' + name)
+            stems.add(stem)
 
     os.makedirs(args.out, exist_ok=True)
     os.makedirs(args.work, exist_ok=True)
@@ -1443,10 +1824,11 @@ def main():
         report["steps"].append("从 style.json 自动抽取样式规格")
     report["style_spec"] = spec
 
-    series_svgs = locate_series_svgs(args.series)
+    series_svgs = ([os.path.join(args.series, name) for name in args.figures]
+                   if args.figures else locate_series_svgs(args.series))
     if not series_svgs:
         report["errors"].append("未发现任何系列 SVG")
-    am, asset_names = read_assets(args.series)
+    am, asset_names = read_assets(args.series, args.figures)
 
     terms_path = os.path.join(args.series, 'terms.csv')
     terms = []
@@ -1483,7 +1865,7 @@ def main():
     for name in figures:
         new_text, n_color, applied = apply_color_map(figures[name], global_map)
         new_text, typo = apply_typography(new_text, spec)
-        new_text, n_obj = apply_object_styles(new_text, spec.get("object_styles"))
+        new_text, n_obj = apply_object_styles(new_text, spec.get("object_styles"), spec.get("role_styles"))
         edits = []
         if n_color:
             edits.append(f"recolor ×{n_color}")
@@ -1522,11 +1904,13 @@ def main():
         report["steps"].append(f"{name}: " + "; ".join(changes_totals[name]["edits"]))
 
         png_name = os.path.splitext(name)[0] + '.png'
-        if render_png(out_svg, os.path.join(args.out, png_name)):
+        required_png = args.require_png or any(str(k).lower() in ('png_files', 'previews')
+                                                for k in contract_fields(contract))
+        if render_png(out_svg, os.path.join(args.out, png_name), browser=required_png):
             produced.append(png_name)
             report["steps"].append(f"{name} -> {png_name} (rendered)")
         else:
-            if any(str(k).lower() in ('png_files', 'previews') for k in contract_fields(contract)):
+            if required_png:
                 report["errors"].append(f"{name}: required PNG unavailable")
             report["warnings"].append(f"{name} 未在本脚本渲染出 PNG（可用环境渲染器补）")
 
@@ -1568,7 +1952,6 @@ def main():
     result_json = build_result_json(case_id, contract, result_fields, asset_map_out, spec, produced)
     write_text(os.path.join(args.out, 'result.json'),
                json.dumps(result_json, ensure_ascii=False, indent=2))
-    produced.append('result.json')
     print(json.dumps(result_json, ensure_ascii=False, indent=2))
 
 

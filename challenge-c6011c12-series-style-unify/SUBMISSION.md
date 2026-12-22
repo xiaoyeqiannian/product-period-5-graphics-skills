@@ -22,7 +22,11 @@
 - **分工与判断规则**：语义判断（style.json 各 key 的真实含义、对象↔素材怎么对应）由 Agent 在 Step 1/2/3.5 完成；机械的确定性改写（改色/统一字体/术语/素材嵌入/result.json）由脚本完成；Step 4 是强制复核闸门（发现映射错误就改 `style_config.json` 的 `color_map`/`object_styles` 后 `--spec` 重跑）。
 - **如何复用**：换一张/新增图稿，用已固化的 `style_config.json` + `asset_map.json` 对新手稿执行 `python3 scripts/unify.py ... --spec style_config.json` 即可沿用同一套规则。
 
+混合命名时，按任务列出全部图稿文件名并追加 `--figures` 参数，其余 SVG 仅作候选素材。新增图需要原始素材文件和上轮映射，显式指定的样式配置必须存在。
+
 ## 好效果
+
+自备两批样例中，首批两张图含不同命名前缀，次批单张新增图复用首批映射和样式。显式选择后分别交付两张和一张 SVG，三张均保留 IL-10 标注、应用 Arial 并嵌入一次素材。此检查覆盖 XML 与交付清单，当前测试环境未生成 PNG。
 
 用自备样例（合成 SVG fixture，覆盖 5 个案例变体 01-01~01-05：2 图/3 图/带素材/带术语/跨图描边与字号文本色不一致）实际回放验证，112/112 项断言全绿（其中 01-05 的 6 项跨图「描边/字号/文本色」统一断言在旧版上会 FAIL，本版修复后全 PASS），结论如下：
 
@@ -32,4 +36,6 @@
 4. **可复用产物**：每张图产出统一 SVG，同时产出 `style_config.json`（palette/font/line/color_map/object_styles）与 `asset_map.json`（含 asset→figure→对象/位置 embed_log）用于新增/替换图稿直接沿用；`result.json` 含真实 case_id + output_contract 字段。
 5. **内容保留**：对象数量、`<text>` 原文（除 terms.csv 指定替换外）、`path d`、坐标、`viewBox` 逐项核对与原图一致（只变样式）。
 
-**已知限制**：① 本地环境无 SVG 栅格化器（无 cairosvg/rsvg/Inkscape/浏览器），PNG 预览由运行环境中的渲染工具（browser-automation / office-renderer / cairosvg）补齐，脚本已做“尽力渲染、失败如实标注”的降级；② 素材嵌入依赖「id/aria-label/data-name/class/同名 text 标注」能定位目标对象，定位不到时如实记 unlocated、不破坏内容，由 Agent 在 Step 3.5 用手工编辑补救；③ style.json 若采用完全陌生的字段命名，自动抽取需经 Step 4 复核修正；④ 语义最难的“无标注、无 id 的形状级对象对应”仍需 Agent 判断，脚本不做破坏性猜测。
+6. **预览交付**：自备两批各两张混合命名图稿，新增批复用首批配置与映射。常规渲染工具不可用时，Chrome 补齐四张 PNG。逐张解码核对尺寸、红色素材中心、蓝点及文字区域，并核对 SVG 的 IL-10 和交付相对路径。模拟浏览器成功退出但未写文件时，旧预览未列入结果，状态为 partial。
+
+**已知限制**：① 浏览器后备渲染依赖 Chrome/Chromium 与 Pillow，仅验证了固定尺寸的自包含 SVG。缺少工具时需按 Step 5 补渲染；② 素材嵌入依赖「id/aria-label/data-name/class/同名 text 标注」能定位目标对象，定位不到时如实记 unlocated、不破坏内容，由 Agent 在 Step 3.5 用手工编辑补救；③ style.json 若采用完全陌生的字段命名，自动抽取需经 Step 4 复核修正；④ 语义最难的“无标注、无 id 的形状级对象对应”仍需 Agent 判断，脚本不做破坏性猜测。
