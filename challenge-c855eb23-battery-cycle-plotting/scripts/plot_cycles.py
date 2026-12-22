@@ -29,6 +29,7 @@ import json
 import csv
 import math
 import codecs
+import re
 
 # ---------------------------------------------------------------------------
 # 1. Column detection
@@ -109,20 +110,51 @@ def _norm_name(name):
     return n.lower().replace("_", "").replace("-", "")
 
 
+# unit tokens that may trail an English column name after "(" / "[" / "_" / "/".
+# Single-letter units (a/v/c/s) are only stripped when they appear AFTER a
+# separator, so a bare header like "Status" (ends in "s") is never truncated.
+_UNIT_TOKENS = {
+    "mah", "ah", "µa", "μa", "ua", "ma", "a", "v", "mv", "uv", "kv", "s", "ms", "h", "min",
+    "g", "mg", "kg", "wh", "mwh", "kwh", "c", "degc", "°c", "℃",
+    "ohm", "mohm", "w", "kw",
+}
+
+
+def _is_unit_chain(tail):
+    """True if `tail` (after a separator) is one or more chained unit tokens,
+    e.g. "mAh", "Ah/g", "mAh·g-1", "degC"."""
+    t = str(tail or "").lower().replace("(", "").replace(")", "").replace(" ", "")
+    if not t:
+        return False
+    parts = re.split(r"[./·]", t)
+    return all(p in _UNIT_TOKENS or _norm_name(p) in _UNIT_TOKENS for p in parts)
+
+
 def _strip_units(name):
-    """Remove a trailing /(...) unit only for matching; keep original for header."""
+    """Normalise a header's unit decorations away so aliases match across
+    "(unit)", "[unit]", "_unit" and "/unit" styles (e.g. Voltage(V), Voltage/V,
+    Current_mA, Capacity/mAh). Keep the original header for unit detection."""
     s = str(name or "").strip().lstrip("\ufeff")
     # cut trailing (...) or [...] group
-    out = s
     while True:
-        start = max(out.rfind("("), out.rfind("["))
+        start = max(s.rfind("("), s.rfind("["))
         if start == -1:
             break
-        if out.rstrip().endswith("]") or out.rstrip().endswith(")"):
-            out = out[:start]
+        if s.rstrip().endswith("]") or s.rstrip().endswith(")"):
+            s = s[:start]
         else:
             break
-    return out
+    # cut trailing "_unit" / "/unit" (and chained units like "/Ah/g")
+    while True:
+        sep = max(s.rfind("_"), s.rfind("/"))
+        if sep == -1:
+            break
+        tail = s[sep + 1:]
+        if _is_unit_chain(tail):
+            s = s[:sep]
+        else:
+            break
+    return s
 
 
 def _candidate_keys(header_name):
@@ -292,9 +324,12 @@ def parse_csv(path):
     except (OSError, TypeError):
         return {}, {}, [], []
     sample = text[:4096]
-    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t ")
     try:
-        reader = csv.reader(io_strings(text), dialect)
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t ")
+    except Exception:
+        dialect = None  # fall through to a plain comma reader
+    try:
+        reader = csv.reader(io_strings(text), dialect) if dialect else csv.reader(io_strings(text))
     except Exception:
         reader = csv.reader(io_strings(text))
     rows = [r for r in reader if any(str(c).strip() for c in r)]
@@ -306,6 +341,11 @@ def parse_csv(path):
     idx = {}
     for canon, (i, _name) in cols.items():
         idx[canon] = i
+    # Normalize each split counter to mAh before summary and curve extraction.
+    split_ah = {k for k in ("charge_capacity", "discharge_capacity")
+                if k in cols and capacity_unit_in(cols[k][1]) == "Ah"}
+    voltage_mv = "voltage" in cols and re.search(
+        r"(?<![a-z])mv(?![a-z])", cols["voltage"][1], re.I)
     n = len(header)
     data = []
     for r in rows[1:]:
@@ -315,7 +355,20 @@ def parse_csv(path):
             continue
         rec = {}
         for canon, i in idx.items():
-            rec[canon] = _to_float(r[i] if i < len(r) else "")
+            cell = r[i] if i < len(r) else ""
+            if canon == "status":
+                # keep the textual step status (charge/discharge/rest) verbatim;
+                # it is the primary, least-ambiguous step indicator.
+                rec[canon] = str(cell).strip()
+            elif canon == "step":
+                # step may be textual ("CC Chg") or numeric; keep raw (unused numerically)
+                rec[canon] = str(cell).strip()
+            else:
+                rec[canon] = _to_float(cell)
+                if canon == "voltage" and voltage_mv:
+                    rec[canon] /= 1000.0
+                if canon in split_ah:
+                    rec[canon] *= 1000.0
         rec["_raw"] = r
         data.append(rec)
     return cols, idx, header, data
@@ -465,52 +518,167 @@ def refine_cc_cv(seq, labels):
     return out
 
 
-def assign_cycles(seq, labels, col_cycle_present, col_step_present):
-    """Return cycle number per row (1-based).
+def resolve_step_conflicts(seq, labels, idx):
+    """Resolve charge/discharge status labels that conflict with their Step block.
 
-    When a cycle column is present, keep the data's own numbering (forward-fill
-    blank cells inside a cycle, which many cyclers only fill on the first row).
-    When absent, infer a new cycle at each rest->charge boundary.
+    Rows sharing a Step number (consecutive, and within the same cycle when the
+    cycle column is present) form one electrochemical step. A stray charge or
+    discharge status inside such a block is a label conflict: attribute the
+    block by its majority status (breaking ties with the block's current-sign
+    majority) and report every corrected row. The decision is made per Step
+    block, never from a single instantaneous current sample, so an in-phase
+    reverse-current pulse keeps the block's phase label.
+    """
+    out = list(labels)
+    conflicts = []
+    if "step" not in idx or "status" not in idx:
+        return out, conflicts
+    n = len(seq)
+    has_cycle = "cycle" in idx
+    max_abs = max((abs(r["current"]) for r in seq
+                   if r.get("current") is not None and not math.isnan(r["current"])), default=0.0)
+    thr = max_abs * 0.05
+
+    def _cycle_val(r):
+        c = r.get("cycle") if has_cycle else None
+        if c is None or (isinstance(c, float) and math.isnan(c)):
+            return None
+        return int(round(c))
+
+    i = 0
+    while i < n:
+        s0 = seq[i].get("step")
+        if s0 is None or str(s0).strip() == "":
+            i += 1
+            continue
+        cyc0 = _cycle_val(seq[i])
+        j = i + 1
+        while j < n:
+            sj = seq[j].get("step")
+            if sj is None or str(sj).strip() == "" or str(sj).strip() != str(s0).strip():
+                break
+            cj = _cycle_val(seq[j])
+            if cyc0 is not None and cj is not None and cj != cyc0:
+                break
+            j += 1
+        block = list(range(i, j))
+        st_labels = []
+        for k in block:
+            st = classify_by_status(seq[k].get("status"))
+            if st in (CHARGE, DISCHARGE):
+                st_labels.append(st)
+        if st_labels:
+            n_ch = st_labels.count(CHARGE)
+            n_dc = st_labels.count(DISCHARGE)
+            if n_ch > n_dc:
+                block_label = CHARGE
+            elif n_dc > n_ch:
+                block_label = DISCHARGE
+            else:
+                c_ch = c_dc = 0
+                for k in block:
+                    c = seq[k].get("current")
+                    if c is None or math.isnan(c):
+                        continue
+                    if c > thr:
+                        c_ch += 1
+                    elif c < -thr:
+                        c_dc += 1
+                if c_ch > c_dc:
+                    block_label = CHARGE
+                elif c_dc > c_ch:
+                    block_label = DISCHARGE
+                else:
+                    block_label = None
+            if block_label is not None:
+                for k in block:
+                    st = classify_by_status(seq[k].get("status"))
+                    if st in (CHARGE, DISCHARGE) and st != block_label:
+                        out[k] = block_label
+                        conflicts.append("row%d:%s->%s" % (k + 1, st, block_label))
+        i = j
+    return out, conflicts
+
+
+def assign_cycles(seq, labels, col_cycle_present, col_step_present):
+    """Return (cycle number per row, info dict).
+
+    When a cycle column carries usable numbers, keep the data's own numbering
+    (including a zero-based 0,1,2 sequence) and forward-fill blank cells inside
+    a cycle. If a blank cell falls on a cycle start (charge onset after
+    rest/discharge, or a numeric Step reset), start the next cycle instead of
+    attributing that first point to the previous cycle, and report the
+    recovered rows. When the cycle column is absent or has no usable numbers,
+    infer cycles from charge onsets / Step resets (no voltage-drop requirement)
+    and renumber them 1..N contiguously; the first point of each new cycle
+    belongs to the new cycle.
     """
     n = len(seq)
     cycles = [None] * n
+    info = {"recovered_rows": [], "blank_column_inferred": False, "inferred": False}
+    charge_kinds = (CHARGE, CC_CHARGE, CV_CHARGE)
 
-    if col_cycle_present:
+    def _step_num(r):
+        if not col_step_present:
+            return None
+        s = r.get("step")
+        if s is None:
+            return None
+        try:
+            return float(str(s).strip())
+        except (TypeError, ValueError):
+            return None
+
+    def _is_cycle_start(i):
+        if i <= 0:
+            return False
+        cur_ch = labels[i] in charge_kinds
+        prev_ch = labels[i - 1] in charge_kinds
+        if cur_ch and not prev_ch:
+            return True
+        if col_step_present:
+            ps, cs = _step_num(seq[i - 1]), _step_num(seq[i])
+            if ps is not None and cs is not None and cs < ps:
+                return True
+        return False
+
+    def _has_number(r):
+        c = r.get("cycle")
+        return c is not None and not (isinstance(c, float) and math.isnan(c))
+
+    use_explicit = col_cycle_present and any(_has_number(r) for r in seq)
+    if use_explicit:
         last = None
         for i, r in enumerate(seq):
             c = r.get("cycle")
-            if c is None or math.isnan(c):
-                cycles[i] = last
+            if c is None or (isinstance(c, float) and math.isnan(c)):
+                if last is None:
+                    last = 1
+                    cycles[i] = last
+                elif _is_cycle_start(i):
+                    last = last + 1
+                    cycles[i] = last
+                    info["recovered_rows"].append(i + 1)
+                else:
+                    cycles[i] = last
                 continue
             k = int(round(c))
-            if k <= 0:
-                k = last or 1
             cycles[i] = k
             last = k
     else:
-        # detect a new cycle when a rest->charge boundary occurs with voltage reset
+        info["inferred"] = True
+        if col_cycle_present:
+            info["blank_column_inferred"] = True
         cur = 1
-        prev = None
         for i in range(n):
+            if i > 0 and _is_cycle_start(i):
+                cur += 1
             cycles[i] = cur
-            if prev is not None and labels[prev] in (REST,) and labels[i] in (CHARGE, CC_CHARGE, CV_CHARGE):
-                # require voltage drop (new cycle starts at low voltage)
-                vp = seq[prev].get("voltage")
-                vi = seq[i].get("voltage")
-                if vp is not None and vi is not None and not math.isnan(vp) and not math.isnan(vi):
-                    if vi < vp:
-                        cur += 1
-                else:
-                    cur += 1
-            prev = i
-
-    # only when cycles were inferred, renumber them contiguous from 1
-    if not col_cycle_present:
         ordered = sorted({c for c in cycles if c is not None})
         if ordered:
             remap = {c: k + 1 for k, c in enumerate(ordered)}
             cycles = [remap[c] if c is not None else None for c in cycles]
-    return cycles
+    return cycles, info
 
 
 # ---------------------------------------------------------------------------
@@ -538,9 +706,101 @@ def capacity_unit_in(canon_col_name):
     return "mAh"
 
 
+def specific_unit_factor(canon_col_name):
+    """Factor to convert a specific-capacity column's native unit to mAh/g.
+
+    A column already in mAh/g (or the ambiguous bare "specific capacity") is
+    returned unchanged; "Ah/g" (or "Ah" hyphen/dot variants) is scaled x1000."""
+    n = str(canon_col_name or "").lower()
+    if "ah" in n and "mah" not in n:
+        return 1000.0
+    return 1.0
+
+
 # ---------------------------------------------------------------------------
 # 6. Metric extraction
 # ---------------------------------------------------------------------------
+
+def _is_charge_kind(s):
+    """Decode a capacity-type / retention-type / CE string into 'use charge?'.
+
+    Discharge keywords are tested first because "discharge" contains "charge"."""
+    s = (s or "").lower()
+    if any(k in s for k in ("放电", "discharge", "dchg", "dis")):
+        return False
+    if any(k in s for k in ("充电", "charge", "chg", "cha")):
+        return True
+    return False  # default: discharge capacity
+
+
+def _ce_numerator_is_charge(v):
+    """True when the configured coulombic-efficiency definition is charge/discharge
+    (vs the default discharge/charge). Accepts "charge_over_discharge",
+    "charge/discharge", "充电/放电", "chargedischarge", etc."""
+    v = str(v or "").strip()
+    if not v:
+        return False
+    vn = _norm_name(v)  # drops "_" and "-"; keeps "/"
+    if "over" in vn:
+        num = vn.split("over")[0]
+    elif "/" in vn:
+        num = vn.split("/")[0]
+    else:
+        num = vn
+    num = num.strip()
+    if num.startswith("放电") or num.startswith("放"):
+        return False
+    if num.startswith("充电") or num.startswith("充"):
+        return True
+    if num.startswith("discharge") or num.startswith("dchg") or num.startswith("dis"):
+        return False
+    if num.startswith("charge") or num.startswith("chg") or num.startswith("cha"):
+        return True
+    # fallback: no ordered keyword — treat "charge" present vs "dis" present
+    if "charge" in num and "dis" not in num:
+        return True
+    return False
+
+
+def integrate_phase(seq, blocks, cols, mass):
+    """Integrate contiguous same-phase samples only. Never bridge rest or clock resets."""
+    missing = float("nan"), []
+    if not mass or mass <= 0 or not {"current", "time"} <= cols.keys():
+        return missing
+    def unit(key):
+        return re.split(r"[(/_\[ ]+", cols[key][1].lower().rstrip(")]"))[-1]
+    ma = {"a": 1000, "ma": 1, "ua": .001, "µa": .001, "μa": .001}.get(unit("current"))
+    hours = {"h": 1, "min": 1/60, "s": 1/3600, "ms": 1/3600000}.get(unit("time"))
+    if not ma or not hours:
+        return missing
+    total, pts, last = 0., [], None
+    for i in (i for block in blocks for i in block):
+        row = seq[i]
+        t, raw_i = row["time"], row["current"]
+        if not math.isfinite(t) or raw_i is None or not math.isfinite(raw_i):
+            return missing
+        if last is not None:
+            dt = t - prev_t
+            if dt < 0 or i != last + 1:
+                return missing
+            # Integrate |I| dt. If the current changes sign inside a sampling
+            # interval, split at the linearly interpolated zero crossing so the
+            # result does not depend on sampling density (an |I| trapezoid over
+            # the raw endpoints overestimates a sign-reversing interval).
+            if (prev_raw > 0 and raw_i < 0) or (prev_raw < 0 and raw_i > 0):
+                denom = abs(prev_raw) + abs(raw_i)
+                total += 0.5 * dt * hours * ((prev_raw * prev_raw + raw_i * raw_i) / denom) * ma
+            else:
+                total += dt * hours * (abs(raw_i) + abs(prev_raw)) * .5 * ma
+        pts.append((total / mass, row.get("voltage", float("nan"))))
+        last, prev_t, prev_raw = i, t, raw_i
+    if total > 0:
+        # Canonicalize float accumulation noise from different sampling grids so
+        # the same |I|dt integral rounds identically (e.g. an exact 1.90625 mAh
+        # value must not round to 1.9063 vs 1.9062 depending on sample density).
+        total = round(total, 12)
+    return (total / mass, pts) if total > 0 else missing
+
 
 def build_cycles(seq, labels, cycles, cols, idx, cfg):
     """Return per-cycle summary + per-cycle curve points."""
@@ -658,28 +918,51 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
 
         # determine capacity unit
         if use_split:
-            cap_unit = capacity_unit_in(cols.get("discharge_capacity", ("", "mAh"))[1])
+            cap_unit = "mAh"  # normalized by parse_csv
+            spec_factor = 1.0
         elif use_specific:
             cap_unit = "specific"
+            # a specific-capacity column in Ah/g must be scaled x1000 -> mAh/g
+            spec_factor = specific_unit_factor(cols.get("specific_capacity", ("", "mAh/g"))[1])
         else:
             cap_unit = capacity_unit_in(cols.get("capacity", ("", "mAh"))[1])
+            spec_factor = 1.0
 
         # to specific capacity mAh/g
         def to_specific(val):
             if val is None or math.isnan(val):
                 return float("nan")
             if cap_unit == "specific":
-                return val
+                return val * spec_factor
             return capacity_to_specific(val, cap_unit if cap_unit != "specific" else "mAh", mass)
 
         charge_sp = to_specific(charge_cap)
         discharge_sp = to_specific(discharge_cap)
 
+        ci = di = []
+        if math.isnan(charge_sp):
+            charge_sp, ci = integrate_phase(seq, charge_blocks, cols, mass)
+        if math.isnan(discharge_sp):
+            discharge_sp, di = integrate_phase(seq, discharge_blocks, cols, mass)
+        if ci or di:
+            cfg.setdefault("integrated", []).append(c)
         ce = float("nan")
-        if (not math.isnan(charge_sp)) and (not math.isnan(discharge_sp)) and charge_sp != 0:
-            ce = discharge_sp / charge_sp * 100.0
+        if (not math.isnan(charge_sp)) and (not math.isnan(discharge_sp)):
+            if _ce_numerator_is_charge(cfg.get("coulombic_efficiency")):
+                num, denom = charge_sp, discharge_sp      # charge / discharge
+            else:
+                num, denom = discharge_sp, charge_sp      # discharge / charge
+            if denom != 0:
+                ce = num / denom * 100.0
+
+        def absolute(raw, specific, integrated):
+            if integrated or cap_unit == "specific":
+                return specific * mass if mass and mass > 0 else float("nan")
+            return capacity_to_specific(raw, cap_unit, 1.)
 
         summary.append({
+            "charge_capacity_mAh": absolute(charge_cap, charge_sp, ci),
+            "discharge_capacity_mAh": absolute(discharge_cap, discharge_sp, di),
             "cycle": c,
             "charge_specific_capacity_mAh_g": charge_sp,
             "discharge_specific_capacity_mAh_g": discharge_sp,
@@ -689,6 +972,7 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
         # build V-Q curves for this cycle
         def curve_points(blocks, kind):
             pts = []
+            last_valid = False
             for b in blocks:
                 vals = [seq[i] for i in b]
                 if use_split or use_specific:
@@ -704,7 +988,13 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
                     if use_split:
                         colname = ("charge_capacity" if kind == CHARGE else "discharge_capacity")
                         cap = r.get(colname)
-                    if v is None or math.isnan(v):
+                    # A missing voltage is a gap in the measured curve: emit a
+                    # break (NaN) instead of skipping the row, otherwise the
+                    # renderer would connect the points on both sides of the gap.
+                    if v is None or (isinstance(v, float) and (math.isnan(v) or not math.isfinite(v))):
+                        if pts and last_valid:
+                            pts.append((float("nan"), float("nan")))
+                        last_valid = False
                         continue
                     # x in specific capacity, referenced to step start (always >=0)
                     if cap is not None and not math.isnan(cap):
@@ -717,14 +1007,20 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
                             x_sp = to_specific(x)
                         if not math.isnan(x_sp):
                             pts.append((x_sp, v))
+                            last_valid = True
+                        else:
+                            if pts and last_valid:
+                                pts.append((float("nan"), float("nan")))
+                            last_valid = False
                     else:
                         # voltage present but capacity missing -> break curve (NaN gap)
-                        if pts:
+                        if pts and last_valid:
                             pts.append((float("nan"), float("nan")))
+                        last_valid = False
             return pts
 
-        cpts = curve_points(charge_blocks, CHARGE)
-        dpts = curve_points(discharge_blocks, DISCHARGE)
+        cpts = ci or curve_points(charge_blocks, CHARGE)
+        dpts = di or curve_points(discharge_blocks, DISCHARGE)
         curves_charge.append((c, cpts))
         curves_discharge.append((c, dpts))
 
@@ -737,54 +1033,171 @@ def build_cycles(seq, labels, cycles, cols, idx, cfg):
 
 def compute_retention(summary, cfg):
     base = cfg["retention_baseline"]
-    ctype = (cfg.get("capacity_type") or "").lower()
-    # "discharge" contains substring "charge", so discharge must be tested first
-    use_charge = False
-    if any(k in ctype for k in ("放电", "discharge", "dchg", "dis", "discharge_specific")):
-        use_charge = False
-    elif any(k in ctype for k in ("charge", "充电", "chg", "cha")):
-        use_charge = True
+    # capacity type used for retention: prefer an explicit retention_type config,
+    # otherwise fall back to capacity_type (both decode via _is_charge_kind).
+    ret_type = cfg.get("retention_type")
+    use_charge = _is_charge_kind(ret_type) if ret_type else _is_charge_kind(cfg.get("capacity_type"))
     key = "charge_specific_capacity_mAh_g" if use_charge else "discharge_specific_capacity_mAh_g"
-    base_val = None
+    base_row = None
     for s in summary:
         if s["cycle"] == base:
-            base_val = s[key]
+            base_row = s
             break
-    if base_val is None:
-        base_val = summary[0][key] if summary else float("nan")
-        base = summary[0]["cycle"] if summary else base
+    flags = []
+    base_txt = ("%g" % base) if isinstance(base, (int, float)) and not isinstance(base, bool) else str(base)
+    if base_row is None:
+        # configured baseline cycle is absent: keep the configured baseline and
+        # leave retention null instead of silently substituting another cycle.
+        base_val = float("nan")
+        valid_base = False
+        flags.append("retention_baseline_missing:requested=%s,available=%s"
+                     % (base_txt, json.dumps([s["cycle"] for s in summary], ensure_ascii=False)))
+    else:
+        base_val = base_row[key]
+        valid_base = not math.isnan(base_val)
+        if not valid_base:
+            flags.append("retention_baseline_capacity_missing:baseline_cycle=%s,capacity_type=%s"
+                         % (base_txt, key))
     for s in summary:
         v = s[key]
-        if math.isnan(v) or math.isnan(base_val) or base_val == 0:
+        if (not valid_base) or math.isnan(v) or base_val == 0:
             s["capacity_retention_pct"] = float("nan")
         else:
             s["capacity_retention_pct"] = v / base_val * 100.0
-    return base, key
+    return base, key, flags
+
+
+_TARGET_RANGE_RE = re.compile(
+    r"^\s*([+-]?\d+(?:\.\d+)?)\s*(?:-|~|～|–|—|\.\.|to|至|到)\s*([+-]?\d+(?:\.\d+)?)\s*$",
+    re.IGNORECASE)
+
+
+def _cycle_int(v):
+    """Return an integer cycle number for numeric-like input, else None.
+
+    Booleans are rejected (True/False are not cycle numbers), non-integral
+    floats/strings are rejected, and invalid elements never raise."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if math.isfinite(v) and float(v).is_integer():
+            return int(v)
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if math.isfinite(f) and f.is_integer():
+            return int(f)
+        return None
+    return None
+
+
+def _parse_target_token(tok, want, invalid):
+    """Parse one comma-separated token: a cycle number, a range ("1-3",
+    "1 to 3", "1~3", "1至3", "1..3"), or whitespace-separated numbers."""
+    s = str(tok).strip()
+    if not s:
+        return
+    m = _TARGET_RANGE_RE.match(s)
+    if m:
+        a, b = _cycle_int(m.group(1)), _cycle_int(m.group(2))
+        if a is None or b is None:
+            invalid.append(s)
+            return
+        if a <= b:
+            want.extend(range(a, b + 1))
+        else:
+            want.extend(range(a, b - 1, -1))
+        return
+    parts = s.replace("，", ",").split()
+    if len(parts) > 1:
+        for p in parts:
+            _parse_target_token(p, want, invalid)
+        return
+    n = _cycle_int(s)
+    if n is None:
+        invalid.append(s)
+    else:
+        want.append(n)
+
+
+def normalize_target_cycles(tc):
+    """Normalize the target_cycles config into (specified, wanted, invalid).
+
+    * None / "" / "all" / "全部" / "*" -> unspecified (plot every cycle).
+    * int/float/string/list/tuple accepted; numeric strings, ranges with
+      "-", "~", "..", "to", "至", "到", comma/semicolon/space lists all work.
+    * invalid elements are ignored and returned in `invalid` (never crash).
+    * order is preserved and duplicates removed (first occurrence wins)."""
+    if tc is None:
+        return False, [], []
+    if isinstance(tc, str):
+        s = tc.strip()
+        if s == "" or s.lower() in ("all", "allcycles", "全部", "*"):
+            return False, [], []
+    elif not isinstance(tc, (list, tuple, int, float, bool)):
+        return True, [], [repr(tc)]
+    want, invalid = [], []
+    if isinstance(tc, (list, tuple)):
+        for item in tc:
+            if isinstance(item, str):
+                for tok in re.split(r"[,，;；]+", item):
+                    _parse_target_token(tok, want, invalid)
+            else:
+                n = _cycle_int(item)
+                if n is None:
+                    invalid.append(item)
+                else:
+                    want.append(n)
+    elif isinstance(tc, str):
+        for tok in re.split(r"[,，;；]+", tc):
+            _parse_target_token(tok, want, invalid)
+    else:
+        n = _cycle_int(tc)
+        if n is None:
+            invalid.append(tc)
+        else:
+            want.append(n)
+    seen = set()
+    uniq = []
+    for c in want:
+        if c not in seen:
+            seen.add(c)
+            uniq.append(c)
+    return True, uniq, invalid
 
 
 def select_target_cycles(summary, cfg):
+    """Resolve target cycles against the cycles actually present.
+
+    Returns a dict with:
+      matched    - existing cycle numbers in requested order (or all cycles
+                   when target_cycles is unspecified);
+      requested  - normalized requested cycles (empty when unspecified);
+      missing    - requested cycles that do not exist in the data;
+      invalid    - invalid config elements that were ignored;
+      specified  - True when the config explicitly restricted the cycles;
+      available  - all cycle numbers present in the data.
+    When specified and nothing matches, matched is [] so the first panel draws
+    no curves (never a silent fallback to all cycles)."""
     tc = cfg.get("target_cycles")
     allc = [s["cycle"] for s in summary]
-    if tc is None or tc == "" or str(tc).strip().lower() in ("all", "全部", "*"):
-        return allc
-    if isinstance(tc, (int, float)):
-        want = [int(round(tc))]
-    elif isinstance(tc, str):
-        s = tc.strip()
-        # support "1-10", "1,5,10", "1 to 10"
-        if "-" in s and "," not in s:
-            a, b = s.split("-", 1)
-            try:
-                want = list(range(int(a), int(b) + 1))
-            except ValueError:
-                want = [int(x) for x in s.replace(",", " ").split() if x.strip().lstrip("+-").isdigit()]
-        else:
-            want = [int(x) for x in s.replace(",", " ").split() if x.strip().lstrip("+-").isdigit()]
-    elif isinstance(tc, (list, tuple)):
-        want = [int(round(x)) for x in tc]
-    else:
-        want = allc
-    return [c for c in want if c in allc]
+    specified, wanted, invalid = normalize_target_cycles(tc)
+    if not specified:
+        return {"matched": list(allc), "requested": [], "missing": [],
+                "invalid": [], "specified": False, "available": list(allc)}
+    avail_set = set(allc)
+    matched = [c for c in wanted if c in avail_set]
+    missing = [c for c in wanted if c not in avail_set]
+    return {"matched": matched, "requested": list(wanted), "missing": missing,
+            "invalid": list(invalid), "specified": True, "available": list(allc)}
 
 
 # ---------------------------------------------------------------------------
@@ -824,20 +1237,25 @@ def render_svg(summary, curves_charge, curves_discharge, target, cfg, missing_fl
         span = hi - lo
         return lo - span * pad, hi + span * pad
 
-    def _svg_line(pts, color, xmin, xmax, ymin, ymax, width=1.6, dash=None):
+    def _svg_line(pts, color, xmin, xmax, ymin, ymax, width=1.6, dash=None, xoff=0):
         d = []
         pen_up = True
         for x, y in pts:
             if x is None or y is None or (not math.isfinite(x)) or (not math.isfinite(y)):
                 pen_up = True
                 continue
-            sx = pad_l + (x - xmin) / (xmax - xmin) * pw
+            sx = xoff + pad_l + (x - xmin) / (xmax - xmin) * pw
             sy = pad_t + (ymax - y) / (ymax - ymin) * ph
             d.append("M" if pen_up else "L")
             d.append("%.2f %.2f" % (sx, sy))
             pen_up = False
         dashattr = f' stroke-dasharray="{dash}"' if dash else ""
-        return f'<path d="{" ".join(d)}" fill="none" stroke="{color}" stroke-width="{width}"{dashattr}/>'
+        dots = []
+        for k in range(0, len(d), 2):
+            if d[k] == "M" and (k + 2 == len(d) or d[k + 2] == "M"):
+                x, y = d[k + 1].split()
+                dots.append(f'<circle cx="{x}" cy="{y}" r="2.4" fill="{color}"/>')
+        return "".join(dots) + f'<path d="{" ".join(d)}" fill="none" stroke="{color}" stroke-width="{width}"{dashattr}/>'
 
     def _x_axis(lo, hi, y, label, unit, xoff=0.0):
         ticks = []
@@ -894,7 +1312,7 @@ def render_svg(summary, curves_charge, curves_discharge, target, cfg, missing_fl
             if math.isfinite(x):
                 xall.append(x)
     if xall:
-        xmin1, xmax1 = _minmax(xall) if min(xall) != 0 else (0.0, max(xall) * 1.05)
+        xmin1, xmax1 = _minmax(xall) if min(xall) != 0 else (0.0, max(xall) * 1.05 or 1.0)
 
     tget = {c: True for c in target}
     for (c, pts) in curves_charge:
@@ -923,7 +1341,7 @@ def render_svg(summary, curves_charge, curves_discharge, target, cfg, missing_fl
     for key, color in (("discharge_specific_capacity_mAh_g", "#1f77b4"),
                        ("charge_specific_capacity_mAh_g", "#d62728")):
         pts = [(s["cycle"], s[key]) for s in summary]
-        parts.append(_svg_line(pts, color, xmin2, xmax2, ymin2, ymax2))
+        parts.append(_svg_line(pts, color, xmin2, xmax2, ymin2, ymax2, xoff=x02))
     parts.append(f'<rect x="{x02+pad_l}" y="{pad_t}" width="{pw:.1f}" height="{ph:.1f}" fill="none" stroke="#333"/>')
     parts.append(_x_axis(xmin2, xmax2, pad_t + ph, "Cycle number", "", xoff=x02))
     parts.append(_y_axis(ymin2, ymax2, x02 + pad_l, "Specific capacity (mAh g⁻¹)"))
@@ -931,14 +1349,16 @@ def render_svg(summary, curves_charge, curves_discharge, target, cfg, missing_fl
 
     # ---- Panel 3: coulombic efficiency vs cycle ----
     x03 = panel_w * 2
-    ymin3, ymax3 = _minmax(ce_key)
-    # CE axis usually 0-110 for readability
-    ce_vals = [v for v in ce_key if not math.isnan(v)]
-    lo3 = max(0.0, min(ce_vals) - 5) if ce_vals else 0.0
-    hi3 = min(130.0, max(ce_vals) + 5) if ce_vals else 110.0
-    ymin3, ymax3 = lo3, hi3
+    ce_vals = [v for v in ce_key if v is not None and not math.isnan(v) and math.isfinite(v)]
+    # dynamic axis: pad the real CE range by 5 on both sides with no hard
+    # ceiling/floor, so every computed value (e.g. >130% or negative) stays
+    # inside the panel.
+    if ce_vals:
+        ymin3, ymax3 = min(ce_vals) - 5.0, max(ce_vals) + 5.0
+    else:
+        ymin3, ymax3 = 0.0, 110.0
     pts = [(s["cycle"], s["coulombic_efficiency_pct"]) for s in summary]
-    parts.append(_svg_line(pts, "#2ca02c", xmin2, xmax2, ymin3, ymax3))
+    parts.append(_svg_line(pts, "#2ca02c", xmin2, xmax2, ymin3, ymax3, xoff=x03))
     parts.append(f'<rect x="{x03+pad_l}" y="{pad_t}" width="{pw:.1f}" height="{ph:.1f}" fill="none" stroke="#333"/>')
     parts.append(_x_axis(xmin2, xmax2, pad_t + ph, "Cycle number", "", xoff=x03))
     parts.append(_y_axis(ymin3, ymax3, x03 + pad_l, "Coulombic efficiency (%)"))
@@ -978,7 +1398,11 @@ def _fmt(x):
 # ---------------------------------------------------------------------------
 
 def _round4(v):
-    return None if v is None or math.isnan(v) else round(v, 4)
+    if v is None or math.isnan(v):
+        return None
+    # Strip float noise before the 4-decimal tie decision so derived metrics
+    # (specific capacity * mass, CE) round consistently for coarse/dense input.
+    return round(round(v, 12), 4)
 
 
 def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missing_flags, status):
@@ -986,6 +1410,8 @@ def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missi
     for s in summary:
         cycles_out.append({
             "cycle": s["cycle"],
+            "charge_capacity_mAh": _round4(s["charge_capacity_mAh"]),
+            "discharge_capacity_mAh": _round4(s["discharge_capacity_mAh"]),
             "charge_specific_capacity_mAh_g": _round4(s["charge_specific_capacity_mAh_g"]),
             "discharge_specific_capacity_mAh_g": _round4(s["discharge_specific_capacity_mAh_g"]),
             "coulombic_efficiency_pct": _round4(s["coulombic_efficiency_pct"]),
@@ -1011,6 +1437,8 @@ def build_result(case_id, cfg, summary, target, base_cycle, retention_key, missi
         "retention_baseline_cycle": base_cycle,
         "retention_capacity_type": retention_key,
         "cycles": cycles_out,
+        "charge_capacity_mAh": [r["charge_capacity_mAh"] for r in cycles_out],
+        "discharge_capacity_mAh": [r["discharge_capacity_mAh"] for r in cycles_out],
         # convenience aliases (defensive coverage for output_contract naming variants)
         "cycle_numbers": cycles_nums,
         "specific_capacity_mAh_g": dis_sp,      # default metric: discharge specific capacity
@@ -1195,14 +1623,36 @@ def load_case_input():
     return None, None
 
 
-def contract_required_schema(contract):
-    """Normalize output_contract -> (required_list, types_map).
+def _resolve_schema_ref(node, root, depth=0):
+    """Resolve a local JSON-Schema $ref ("#/$defs/X" / "#/definitions/X")."""
+    if not isinstance(node, dict) or depth > 8:
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        cur = root
+        ok = True
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                ok = False
+                break
+        if ok:
+            return _resolve_schema_ref(cur, root, depth + 1)
+    return node
 
-    Accepts the JSON-Schema form ({properties, required, ...}), a flat
-    {field: type} map, a list of field-name strings, or a list of
+
+def contract_schema_info(contract):
+    """Normalize output_contract -> required/types/properties + nested cycles schema.
+
+    Accepts the JSON-Schema form ({properties, required, items, allOf, $ref}),
+    a flat {field: type} map, a list of field-name strings, or a list of
     {name, type, required} rows (same shapes the platform grader accepts)."""
-    types = {}
-    required = []
+    info = {"required": [], "types": {}, "properties": {},
+            "cycle_required": [], "cycle_props": {}}
+    required = info["required"]
+    types = info["types"]
 
     def add_req(name):
         if isinstance(name, str) and name not in required:
@@ -1215,8 +1665,7 @@ def contract_required_schema(contract):
         is_bare_schema = not fields and not props and not isinstance(contract.get("required"), list) \
             and any(mk in contract for mk in schema_markers)
         if is_bare_schema:
-            # a JSON Schema that declares no required fields -> nothing mandatory
-            return required, types
+            return info
         if isinstance(contract.get("required"), list):
             for k in contract["required"]:
                 add_req(k)
@@ -1232,11 +1681,46 @@ def contract_required_schema(contract):
         elif any(isinstance(v, str) for v in contract.values()):
             for k in contract:
                 add_req(k)
+        if isinstance(contract.get("allOf"), list):
+            for branch in contract["allOf"]:
+                b = _resolve_schema_ref(branch, contract)
+                if isinstance(b, dict):
+                    for k in (b.get("required") if isinstance(b.get("required"), list) else []):
+                        add_req(k)
+                    bp = b.get("properties") if isinstance(b.get("properties"), dict) else {}
+                    for k, pv in bp.items():
+                        props.setdefault(k, pv)
         if props:
-            for k, p in props.items():
-                if isinstance(p, dict) and isinstance(p.get("type"), str):
-                    types[k] = p["type"]
-        return required, types
+            for k, pv in props.items():
+                if isinstance(pv, dict) and isinstance(pv.get("type"), str):
+                    types[k] = pv["type"]
+        info["properties"] = props
+        cyc = props.get("cycles")
+        if cyc is None:
+            for k, pv in props.items():
+                if _norm_key(k) in ("cycles", "cycledata", "cycleresults"):
+                    cyc = pv
+                    break
+        cyc = _resolve_schema_ref(cyc, contract)
+        if isinstance(cyc, dict):
+            items = _resolve_schema_ref(cyc.get("items"), contract)
+            if isinstance(items, dict):
+                cp = items.get("properties") if isinstance(items.get("properties"), dict) else {}
+                cr = items.get("required") if isinstance(items.get("required"), list) else []
+                if isinstance(items.get("allOf"), list):
+                    for branch in items["allOf"]:
+                        b = _resolve_schema_ref(branch, contract)
+                        if isinstance(b, dict):
+                            if isinstance(b.get("required"), list):
+                                cr = list(cr) + list(b["required"])
+                            bp = b.get("properties") if isinstance(b.get("properties"), dict) else {}
+                            for k, pv in bp.items():
+                                cp.setdefault(k, pv)
+                info["cycle_props"] = cp
+                for k in cr:
+                    if isinstance(k, str) and k not in info["cycle_required"]:
+                        info["cycle_required"].append(k)
+        return info
 
     if isinstance(contract, list):
         for row in contract:
@@ -1247,7 +1731,13 @@ def contract_required_schema(contract):
                     add_req(row["name"])
                 if isinstance(row.get("type"), str):
                     types[row["name"]] = row["type"]
-    return required, types
+    return info
+
+
+def contract_required_schema(contract):
+    """Backward-compatible wrapper -> (required_list, types_map)."""
+    info = contract_schema_info(contract)
+    return info["required"], info["types"]
 
 
 def _norm_key(s):
@@ -1258,21 +1748,114 @@ def _norm_key(s):
     return "".join(out)
 
 
-def contract_value(key, result):
-    """Best-effort typed value for a required output_contract field.
-    Returns _MISSING when the name is not recognised (runtime AI fills it)."""
+def _strip_cycle_scope(k):
+    for suf in ("percycle", "eachcycle", "bycycle", "cyclewise", "cycleseries",
+                "cyclearray", "cyclevalues", "cycles", "array", "values", "value",
+                "series", "list", "curve", "data"):
+        if k.endswith(suf) and len(k) > len(suf):
+            return k[:-len(suf)]
+    return k
+
+
+def _metric_from_name(key):
+    """Semantic classification of a contract field name.
+
+    Returns (metric, meta). metric is one of ce / retention /
+    charge_absolute / discharge_absolute / charge_specific /
+    discharge_specific / specific_capacity_default, or None. Truly ambiguous
+    names (e.g. bare "capacity", "value") return (None, {"ambiguous": True}).
+    Units are taken from the name when explicit (mAh, Ah, mAh/g, Ah/g, pct,
+    fraction); unitless capacity names use the script's column convention
+    (charge_capacity/discharge_capacity = absolute mAh) and are disclosed in
+    contract_coverage.field_conventions."""
+    raw = str(key or "")
+    low = raw.lower()
+    k = _norm_key(raw)
+    kb = _strip_cycle_scope(k)
+    has_pct = ("pct" in k) or ("percent" in k) or ("percentage" in k) or ("%" in low)
+    has_fraction = ("fraction" in k) or ("ratio" in k)
+    if ("efficiency" in kb or "coulombic" in kb or "库仑" in low
+            or kb in ("ce", "cepct", "cepercent", "cefraction", "ceratio")):
+        if "energy" in kb or "能量" in low:
+            return None, {"ambiguous": True,
+                          "reason": "energy efficiency is not a computed metric"}
+        return "ce", {"unit": "fraction" if (has_fraction and not has_pct) else "pct",
+                      "unit_explicit": has_pct or has_fraction}
+    if "retention" in kb or "保持率" in low:
+        return "retention", {"unit": "fraction" if (has_fraction and not has_pct) else "pct",
+                             "unit_explicit": has_pct or has_fraction}
+    if ("capacity" in kb or "比容量" in low or "容量" in low or "cap" in kb):
+        if "discharge" in low or "放电" in low or "dchg" in kb or kb.startswith("dis"):
+            direction = "discharge"
+        elif "charge" in low or "充电" in low or kb.startswith("chg"):
+            direction = "charge"
+        else:
+            direction = None
+        is_specific = ("specific" in kb or "mahg" in k or "ahg" in k
+                       or "mah/g" in low or "ah/g" in low or "比容量" in low
+                       or "pergram" in kb or "perg" in kb)
+        if "mahg" in k or "mah/g" in low:
+            unit = "mAh/g"
+        elif "ahg" in k or "ah/g" in low:
+            unit = "Ah/g"
+        elif "mah" in k:
+            unit = "mAh"
+        elif "ah" in k:
+            unit = "Ah"
+        else:
+            unit = None
+        if direction is None:
+            if is_specific and kb in ("specificcapacity", "specificcapacitymahg", "specificcapacityahg"):
+                return "specific_capacity_default", {"unit": unit or "mAh/g"}
+            return None, {
+                "ambiguous": True,
+                "reason": "capacity direction (charge/discharge) or unit (absolute vs specific) is ambiguous",
+                "candidates": ["charge_capacity_mAh", "discharge_capacity_mAh",
+                               "charge_specific_capacity_mAh_g",
+                               "discharge_specific_capacity_mAh_g"]}
+        if is_specific:
+            meta = {"unit": unit or "mAh/g"}
+            if unit is None:
+                meta["convention"] = "unitless specific capacity treated as mAh/g"
+            return "%s_specific" % direction, meta
+        meta = {"unit": unit or "mAh"}
+        if unit is None:
+            meta["convention"] = ("unitless %s capacity treated as absolute mAh "
+                                  "(script column convention)" % direction)
+        return "%s_absolute" % direction, meta
+    if kb in ("value", "metric", "data", "result", "number", "val", "score",
+              "quantity", "rate", "performance"):
+        return None, {"ambiguous": True,
+                      "reason": "generic field name does not identify a metric"}
+    return None, {}
+
+
+def _scale_list(vals, factor):
+    if not isinstance(vals, list):
+        return vals
+    out = []
+    for v in vals:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out.append(round(v * factor, 6))
+        else:
+            out.append(v)
+    return out
+
+
+def _contract_value_meta(key, result):
+    """Best-effort typed value + metadata for a top-level contract field."""
     k = _norm_key(key)
-    m = {
+    direct = {
         "caseid": result.get("case_id"), "case": result.get("case_id"),
         "cid": result.get("case_id"), "id": result.get("case_id"),
         "status": result.get("status"),
         "figure": result.get("figure"), "figuresvg": result.get("figure"),
         "figurepath": result.get("figure"), "figurefile": result.get("figure"),
+        "plot": result.get("figure"), "svg": result.get("figure"),
         "producedfiles": result.get("produced_files"),
         "producedoutputs": result.get("produced_files"),
         "outputfiles": result.get("produced_files"),
         "files": result.get("produced_files"),
-        "plot": result.get("figure"), "svg": result.get("figure"),
         "cyclecount": result.get("cycle_count"), "ncycles": result.get("cycle_count"),
         "numcycles": result.get("cycle_count"),
         "targetcycles": result.get("target_cycles"),
@@ -1281,57 +1864,188 @@ def contract_value(key, result):
         "cycleresults": result.get("cycles"),
         "capacityretention": result.get("capacity_retention"),
         "capacityretentionpct": result.get("capacity_retention_pct"),
-        "retention": result.get("capacity_retention_pct"),
-        "retentionpct": result.get("capacity_retention_pct"),
         "coulombicefficiency": result.get("coulombic_efficiency"),
         "coulombicefficiencypct": result.get("coulombic_efficiency_pct"),
-        "ce": result.get("coulombic_efficiency_pct"),
-        "efficiency": result.get("coulombic_efficiency_pct"),
-        "dischargecapacity": result.get("discharge_specific_capacity_mAh_g"),
-        "dischargespecificcapacity": result.get("discharge_specific_capacity_mAh_g"),
-        "dischargecapacitymahg": result.get("discharge_specific_capacity_mAh_g"),
-        "chargecapacity": result.get("charge_specific_capacity_mAh_g"),
-        "chargespecificcapacity": result.get("charge_specific_capacity_mAh_g"),
         "specificcapacity": result.get("specific_capacity_mAh_g"),
         "specificcapacitymahg": result.get("specific_capacity_mAh_g"),
-        "capacity": result.get("specific_capacity_mAh_g"),
         "config": result.get("config_used"), "configused": result.get("config_used"),
         "missingdata": result.get("missing_data"), "missing": result.get("missing_data"),
-        "limitations": result.get("limitations"),
-        "limitst": result.get("limitations"),
+        "limitations": result.get("limitations"), "limitst": result.get("limitations"),
         "summary": result.get("summary"), "note": result.get("summary"),
         "notes": result.get("summary"),
         "sources": result.get("sources"),
         "uncertainty": result.get("uncertainty"), "warnings": result.get("uncertainty"),
+        "retentionbaselinecycle": result.get("retention_baseline_cycle"),
+        "retentioncapacitytype": result.get("retention_capacity_type"),
     }
-    return m.get(k, _MISSING)
+    if k in direct:
+        return direct[k], {}
+    metric, meta = _metric_from_name(key)
+    if metric == "ce":
+        src = result.get("coulombic_efficiency_pct")
+        if meta.get("unit") == "fraction":
+            return _scale_list(src, 0.01), {"unit": "fraction",
+                                            "convention": "efficiency fraction = pct/100"}
+        return src, {}
+    if metric == "retention":
+        src = result.get("capacity_retention_pct")
+        if meta.get("unit") == "fraction":
+            return _scale_list(src, 0.01), {"unit": "fraction",
+                                            "convention": "retention fraction = pct/100"}
+        return src, {}
+    if metric in ("charge_absolute", "discharge_absolute"):
+        direction = "charge" if metric.startswith("charge") else "discharge"
+        src = result.get("%s_capacity_mAh" % direction)
+        out_meta = {}
+        if meta.get("unit") == "Ah":
+            src = _scale_list(src, 0.001)
+            out_meta = {"unit": "Ah", "convention": "%s: mAh/1000" % key}
+        elif meta.get("convention"):
+            out_meta = {"unit": "mAh", "convention": meta["convention"]}
+        return src, out_meta
+    if metric in ("charge_specific", "discharge_specific"):
+        direction = "charge" if metric.startswith("charge") else "discharge"
+        src = result.get("%s_specific_capacity_mAh_g" % direction)
+        out_meta = {}
+        if meta.get("unit") == "Ah/g":
+            src = _scale_list(src, 0.001)
+            out_meta = {"unit": "Ah/g", "convention": "%s: mAh/g / 1000" % key}
+        elif meta.get("convention"):
+            out_meta = {"unit": "mAh/g", "convention": meta["convention"]}
+        return src, out_meta
+    if metric == "specific_capacity_default":
+        src = result.get("specific_capacity_mAh_g")
+        if meta.get("unit") == "Ah/g":
+            return _scale_list(src, 0.001), {"unit": "Ah/g",
+                                             "convention": "specific capacity mAh/g / 1000"}
+        return src, {}
+    return _MISSING, meta
+
+
+def contract_value(key, result):
+    """Best-effort typed value for a required output_contract field.
+    Returns _MISSING when the name is not recognised (runtime AI fills it)."""
+    v, _meta = _contract_value_meta(key, result)
+    return v
+
+
+def _cycle_contract_value_meta(name, cyc):
+    """Resolve one per-cycle contract element name against a cycle object."""
+    k = _norm_key(name)
+    if k in ("cycle", "cyclenumber", "cycleno", "cyclenum", "cycleindex",
+             "index", "序号", "循环", "循环号", "圈数"):
+        return cyc.get("cycle"), {}
+    metric, meta = _metric_from_name(name)
+    if metric == "ce":
+        v = cyc.get("coulombic_efficiency_pct")
+        if meta.get("unit") == "fraction" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(v / 100.0, 6), {"unit": "fraction", "convention": "efficiency fraction = pct/100"}
+        return v, {}
+    if metric == "retention":
+        v = cyc.get("capacity_retention_pct")
+        if meta.get("unit") == "fraction" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(v / 100.0, 6), {"unit": "fraction", "convention": "retention fraction = pct/100"}
+        return v, {}
+    if metric in ("charge_absolute", "discharge_absolute"):
+        direction = "charge" if metric.startswith("charge") else "discharge"
+        v = cyc.get("%s_capacity_mAh" % direction)
+        if meta.get("unit") == "Ah" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(v / 1000.0, 6), {"unit": "Ah", "convention": "%s: mAh/1000" % name}
+        if meta.get("convention"):
+            return v, {"unit": "mAh", "convention": meta["convention"]}
+        return v, {}
+    if metric in ("charge_specific", "discharge_specific"):
+        direction = "charge" if metric.startswith("charge") else "discharge"
+        v = cyc.get("%s_specific_capacity_mAh_g" % direction)
+        if meta.get("unit") == "Ah/g" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(v / 1000.0, 6), {"unit": "Ah/g", "convention": "%s: mAh/g / 1000" % name}
+        if meta.get("convention"):
+            return v, {"unit": "mAh/g", "convention": meta["convention"]}
+        return v, {}
+    if metric == "specific_capacity_default":
+        v = cyc.get("discharge_specific_capacity_mAh_g")
+        if meta.get("unit") == "Ah/g" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(v / 1000.0, 6), {"unit": "Ah/g",
+                                          "convention": "specific capacity mAh/g / 1000"}
+        return v, {}
+    return _MISSING, meta
 
 
 def inject_contract_fields(result, contract):
     """Ensure every required output_contract field is present in `result`.
 
-    Known field names are filled with matching computed values; unknown names
-    are left for the runtime AI and recorded in contract_coverage.missing."""
+    Top-level fields (flat map / list / JSON Schema required) and nested
+    per-cycle element fields (cycles.items.required / properties) are resolved
+    semantically with explicit unit handling (mAh/Ah, mAh/g/Ah/g, pct/fraction).
+    Genuinely ambiguous names (e.g. bare "capacity" or "value") are never
+    guessed: they stay missing and are recorded in contract_coverage.ambiguous.
+    Unknown names are recorded in contract_coverage.missing for the runtime AI."""
     if not contract:
         return result
-    required, _types = contract_required_schema(contract)
-    filled, missing = [], []
+    info = contract_schema_info(contract)
+    required = info["required"]
+    filled, missing, ambiguous, conventions = [], [], [], {}
     for name in required:
         if name in result:
             filled.append(name)
             continue
-        v = contract_value(name, result)
+        v, meta = _contract_value_meta(name, result)
         if v is _MISSING:
             missing.append(name)
+            if meta.get("ambiguous"):
+                ambiguous.append({"field": name, "reason": meta.get("reason", "ambiguous"),
+                                  "candidates": meta.get("candidates", [])})
             continue
         result[name] = v
         filled.append(name)
-    if required:
-        result["contract_coverage"] = {
+        if meta.get("convention"):
+            conventions[name] = meta["convention"]
+    cycle_required = list(info["cycle_required"])
+    cycle_props = info["cycle_props"]
+    cycle_targets = cycle_required + [k for k in cycle_props if k not in cycle_required]
+    cyc_filled, cyc_missing, cyc_ambiguous = [], [], []
+    cycles_list = result.get("cycles")
+    if cycle_targets and isinstance(cycles_list, list):
+        for name in cycle_targets:
+            if all(isinstance(c, dict) and name in c for c in cycles_list):
+                cyc_filled.append(name)
+                continue
+            ok_any = False
+            for cyc in cycles_list:
+                if not isinstance(cyc, dict) or name in cyc:
+                    continue
+                v, meta = _cycle_contract_value_meta(name, cyc)
+                if v is _MISSING:
+                    if meta.get("ambiguous") and not any(a["field"] == name for a in cyc_ambiguous):
+                        cyc_ambiguous.append({"field": "cycles[]." + name,
+                                              "reason": meta.get("reason", "ambiguous"),
+                                              "candidates": meta.get("candidates", [])})
+                    continue
+                cyc[name] = v
+                ok_any = True
+                if meta.get("convention") and ("cycles[]." + name) not in conventions:
+                    conventions["cycles[]." + name] = meta["convention"]
+            if ok_any:
+                cyc_filled.append(name)
+            elif not any(a["field"] == "cycles[]." + name for a in cyc_ambiguous):
+                cyc_missing.append(name)
+        if cyc_filled:
+            cyc_filled = [n for n in cycle_targets if n in cyc_filled]
+    if required or cycle_targets:
+        cov = {
             "required_fields": required,
             "filled": filled,
             "missing": missing,
         }
+        if cycle_targets:
+            cov["cycles_required_fields"] = cycle_required
+            cov["cycles_filled"] = cyc_filled
+            cov["cycles_missing"] = cyc_missing
+        if ambiguous or cyc_ambiguous:
+            cov["ambiguous"] = ambiguous + cyc_ambiguous
+        if conventions:
+            cov["field_conventions"] = conventions
+        result["contract_coverage"] = cov
     return result
 
 
@@ -1388,12 +2102,23 @@ def main():
         sys.exit(0)
 
     labels = identify_rows(seq)
+    labels, step_conflicts = resolve_step_conflicts(seq, labels, idx)
+    if step_conflicts:
+        missing_flags.append("step_label_conflict_resolved(by_step_block):%s" % ",".join(step_conflicts))
     labels = refine_cc_cv(seq, labels)
-    cycles = assign_cycles(seq, labels, "cycle" in idx, "step" in idx)
+    cycles, cyc_info = assign_cycles(seq, labels, "cycle" in idx, "step" in idx)
+    if cyc_info.get("blank_column_inferred"):
+        missing_flags.append("cycle_numbers_missing(inferred_from_step_boundaries)")
+    if cyc_info.get("recovered_rows"):
+        missing_flags.append("cycle_number_recovered_from_step_boundary:rows=%s" % cyc_info["recovered_rows"])
 
     summary, curves_charge, curves_discharge = build_cycles(seq, labels, cycles, cols, idx, cfg)
-    base_cycle, retention_key = compute_retention(summary, cfg)
-    target = select_target_cycles(summary, cfg)
+    if cfg.get("integrated"):
+        missing_flags.append("capacity_integrated_trapezoid:cycles=%s" % cfg["integrated"])
+    base_cycle, retention_key, retention_flags = compute_retention(summary, cfg)
+    missing_flags.extend(retention_flags)
+    target_info = select_target_cycles(summary, cfg)
+    target = target_info["matched"]
 
     # record cycles whose metrics could not be computed (missing data): kept null,
     # never zero-filled, and surfaced in missing_data so the figure note / contract
@@ -1406,6 +2131,21 @@ def main():
                            or math.isnan(s.get("capacity_retention_pct", float("nan"))))]
         if null_cycles:
             missing_flags.append("metric_null(kept_null_not_zero-filled):cycles=%s" % null_cycles)
+
+    # disclose target_cycles config problems instead of silently falling back
+    target_incomplete = False
+    if target_info["specified"]:
+        if target_info["invalid"]:
+            missing_flags.append(
+                "target_cycle_invalid_ignored:%s"
+                % json.dumps(target_info["invalid"], ensure_ascii=False, default=str))
+            target_incomplete = True
+        if target_info["missing"]:
+            missing_flags.append(
+                "target_cycle_missing:requested=%s,available=%s"
+                % (json.dumps(target_info["requested"], ensure_ascii=False),
+                   json.dumps(target_info["available"], ensure_ascii=False)))
+            target_incomplete = True
 
     # case_id: /input/case.json (authoritative) -> config -> env
     case_id, contract = load_case_input()
@@ -1425,22 +2165,52 @@ def main():
 
     if not summary:
         status = "partial"
-    elif any(not math.isnan(s["discharge_specific_capacity_mAh_g"]) for s in summary) or any(
-            not math.isnan(s["charge_specific_capacity_mAh_g"]) for s in summary):
-        status = "success"
-    else:
+    elif any(math.isnan(s["discharge_specific_capacity_mAh_g"])
+             or math.isnan(s["charge_specific_capacity_mAh_g"])
+             or math.isnan(s["coulombic_efficiency_pct"])
+             or math.isnan(s.get("capacity_retention_pct", float("nan")))
+             for s in summary):
         status = "partial"
+    elif target_incomplete:
+        status = "partial"
+    else:
+        status = "complete"
 
-    # compute figure
+    # compute figure — never fall back to all cycles when an explicit target
+    # selection matched nothing (the first panel must then show no curves).
     fig_path = os.path.join(out_dir, "figure.svg")
+    stale_paths = [fig_path]
+    case_sub = safe_case_subdir(out_dir, case_id) if case_id else None
+    if case_id and case_sub is None:
+        missing_flags.append("case_id_subdir_skipped:case_id=%s(not a single safe path component)"
+                             % json.dumps(case_id, ensure_ascii=False, default=str))
+    if case_sub:
+        stale_paths.append(os.path.join(case_sub, "figure.svg"))
+    def clear_figures():
+        for path in stale_paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+    clear_figures()
     try:
-        render_svg(summary, curves_charge, curves_discharge, target or [s["cycle"] for s in summary],
+        render_svg(summary, curves_charge, curves_discharge, target,
                    cfg, missing_flags, fig_path)
+        if not os.path.getsize(fig_path):
+            raise ValueError("empty figure")
     except Exception as e:  # figure failure must not kill result.json
         missing_flags.append(f"figure_error:{e}")
+        clear_figures()
+        status = "partial"
         fig_path = None
 
     result = build_result(case_id, cfg, summary, target, base_cycle, retention_key, missing_flags, status)
+    if fig_path is None:
+        result.update(figure=None, produced_files=["result.json"])
+    if target_info["specified"] and (target_info["missing"] or target_info["invalid"]):
+        result["target_cycles_requested"] = target_info["requested"]
+        result["target_cycles_missing"] = target_info["missing"]
+        result["target_cycles_invalid"] = target_info["invalid"]
     inject_contract_fields(result, contract)
     # write both to <out>/result.json (platform reads here) and to
     # <out>/<case_id>/result.json (per-case monotonic copy, same as the harness
@@ -1448,14 +2218,23 @@ def main():
     rp = os.path.join(out_dir, "result.json")
     with open(rp, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
-    if case_id:
-        sub = os.path.join(out_dir, str(case_id))
-        os.makedirs(sub, exist_ok=True)
-        with open(os.path.join(sub, "result.json"), "w", encoding="utf-8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-        if fig_path and os.path.exists(fig_path):
-            import shutil as _shutil
-            _shutil.copyfile(fig_path, os.path.join(sub, "figure.svg"))
+    if case_sub:
+        try:
+            os.makedirs(case_sub, exist_ok=True)
+            with open(os.path.join(case_sub, "result.json"), "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+            if fig_path and os.path.exists(fig_path):
+                import shutil as _shutil
+                _shutil.copyfile(fig_path, os.path.join(case_sub, "figure.svg"))
+        except OSError as e:
+            missing_flags.append("case_id_subdir_write_failed:%s" % e)
+            result["missing_data"] = missing_flags
+            result["limitations"] = list(missing_flags)
+            result["uncertainty"] = list(missing_flags)
+            if fig_path is None:
+                result.update(figure=None, produced_files=["result.json"])
+            with open(rp, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
     print(json.dumps({"status": status, "cycles": len(summary),
                       "figure": fig_path, "result": rp,
                       "contract": result.get("contract_coverage")}, ensure_ascii=False))
@@ -1467,6 +2246,30 @@ def cfg_raw_get(path, key):
     except Exception:
         cfg = {}
     return cfg.get(key) if isinstance(cfg, dict) else None
+
+
+def safe_case_subdir(out_dir, case_id):
+    """Return <out_dir>/<case_id> only for a single plain path component that
+    stays directly under out_dir and is not a symlink (or existing non-dir).
+    Otherwise return None so the root outputs are still written."""
+    if not case_id:
+        return None
+    name = str(case_id)
+    if name in (".", "..") or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    if "\x00" in name:
+        return None
+    sub = os.path.join(out_dir, name)
+    try:
+        if os.path.islink(sub):
+            return None
+        if os.path.dirname(os.path.realpath(sub)) != os.path.realpath(out_dir):
+            return None
+        if os.path.exists(sub) and not os.path.isdir(sub):
+            return None
+    except OSError:
+        return None
+    return sub
 
 
 def case_id_from_input():

@@ -43,7 +43,7 @@ actual files. Never fabricate measurements: missing data stays missing.
    measure, not optional work.
 
    **Immediately write an early, contract-shaped `/app/output/result.json`** (real
-   `case_id`, `status: "working"`, every contract field present as a best-effort
+   `case_id`, `status: "partial"`, every contract field present as a best-effort
    value) and update it with real numbers as you progress — never leave result.json
    until the very end.
 
@@ -111,10 +111,22 @@ actual files. Never fabricate measurements: missing data stays missing.
      falling = discharge, plateau = rest.
 - Within a charge phase, split **CC charge** (voltage rising, current ~constant)
   from **CV charge** (voltage plateau, current decaying) when both are visible.
+- **Step label conflicts:** rows sharing a Step number (within a cycle) form one
+  step. If a row's status conflicts with the majority status of its Step block
+  (a mislabeled endpoint or middle point), attribute the whole block by its
+  majority status, using the block's current-sign majority only as a tie-break.
+  Never re-segment a step from a single instantaneous current sample (an
+  in-phase reverse-current pulse stays in its phase), and record each corrected
+  row in `missing_data` as `step_label_conflict_resolved(...)`.
 - Each charge/discharge phase belongs to a **cycle**. Use the cycle column when
-  present (keep the data's own numbering; forward-fill blank cycle cells). When
-  absent, a new cycle begins at each rest→charge boundary that also resets voltage
-  to a low value. Renumber inferred cycles 1..N contiguously.
+  present and keep the data's own numbering (including a zero-based 0,1,2
+  sequence); forward-fill blank cells inside a cycle. If a blank cell falls on a
+  cycle start (charge onset after rest/discharge, or a numeric Step reset),
+  start the next cycle instead of attributing that first point to the previous
+  cycle, and record the recovered row. When the cycle column is absent or has no
+  usable numbers, infer a new cycle at each charge onset (rest/discharge→charge,
+  even without a voltage drop) or Step reset, and renumber inferred cycles 1..N
+  contiguously; the first point of a new cycle belongs to the new cycle.
 
 ## Unit & specific-capacity conversion
 
@@ -149,6 +161,11 @@ actual files. Never fabricate measurements: missing data stays missing.
   and Q is the config-specified capacity type (default discharge specific capacity).
   If the config says charge capacity, use charge; "discharge" contains the substring
   "charge" so always test 放电/discharge/dchg before 充电/charge.
+  If the configured baseline cycle is absent from the data (or its capacity is
+  missing), keep `retention_baseline_cycle` equal to the configured value, emit
+  `capacity_retention_pct` as `null` for every cycle, set `status` to `partial`,
+  and record `retention_baseline_missing` / `retention_baseline_capacity_missing`
+  in `missing_data` — never substitute another cycle for the configured baseline.
 - **Capacity type**: honor `capacity_type`/`容量类型` (discharge vs charge; capacity
   vs specific capacity). Default is discharge specific capacity.
 - **Coulombic efficiency**: default `CE = discharge_capacity / charge_capacity × 100%`
@@ -165,6 +182,11 @@ actual files. Never fabricate measurements: missing data stays missing.
 - Curves break where data is absent (a NaN gap), which is the correct, honest
   rendering. If a whole column (e.g. current, step) is missing, fall back as in
   "Step identification" and record the fallback.
+- When capacity has to be integrated from current (capacity cells missing), use
+  the actual time intervals and integrate `|I| dt` with linear zero-crossing
+  splitting inside any interval whose current changes sign, so the result does
+  not depend on sampling density. Measured capacity columns always take priority
+  over integration.
 - If a required metric cannot be computed for a cycle (e.g. no discharge capacity),
   emit it as `null` in `result.json` and keep going. Do not zero-fill.
 
@@ -175,7 +197,9 @@ Draw a multi-panel figure:
    color, discharge in another), x-axis `Specific capacity (mAh·g⁻¹)` (or `Capacity
    (mAh)` if mass is unavailable), y-axis `Voltage (V)`.
 2. **Specific capacity vs cycle number** with both charge and discharge series.
-3. **Coulombic efficiency vs cycle number** (0–110 % range typical).
+3. **Coulombic efficiency vs cycle number** (axis auto-scales to the computed
+   CE range with padding; no hard 130 % cap, so values above 130 % or negative
+   stay inside the panel).
 Every axis label carries its unit; every curve and its annotation must match the
 computed numbers in `result.json` (single source of truth: compute once, use the
 same values for both). Editable SVG is preferred; add a title/legend and a note
@@ -187,7 +211,7 @@ Write `/app/output/result.json` containing **all** of the original `output_contr
 fields (never delete or rename them; copy each field name verbatim) plus at least:
 
 - `case_id` (real id from `/input/case.json`, never a placeholder)
-- `status` (`success`, `partial`, or `failed`)
+- `status` (`complete` when all metrics were computed, else `partial`)
 - `figure` (`"figure.svg"`)
 - `cycle_count`
 - `target_cycles`
@@ -209,9 +233,13 @@ fields (never delete or rename them; copy each field name verbatim) plus at leas
 
 Also write `/app/output/figure.svg`, and mirror both `result.json` and `figure.svg`
 into `/app/output/<case_id>/` (the script already does this when `case_id` is
-known). Keep all files within the runtime contract (≤50 UTF-8 text files,
-≤500 KB each, ≤2 MB total for the Skill; runtime artifacts under `/app/output`
-may be binary and are retained independently).
+known). If `case_id` is not a single safe path component (contains a path
+separator, is `.`/`..`, is a symlink, or resolves outside the output dir), skip
+the per-case mirror, record `case_id_subdir_skipped` in `missing_data`, and still
+write the root `result.json`/`figure.svg` with the real `case_id`. Keep all files
+within the runtime contract (≤50 UTF-8 text files, ≤500 KB each, ≤2 MB total for
+the Skill; runtime artifacts under `/app/output` may be binary and are retained
+independently).
 
 ## Self-check before finalizing
 
@@ -231,4 +259,4 @@ may be binary and are retained independently).
   `result.json.contract_coverage.missing` is empty.
 
 If any check cannot be satisfied without inventing data, return `status: partial`
-(or `failed`) and record the exact limitation in `missing_data` / `config_used`.
+and record the exact limitation in `missing_data` / `config_used`.

@@ -65,6 +65,15 @@ result.json 的 `missing_data` 里如实列出，便于定位。
    `[{name,type,required}]` 行 / 字段名列表）的假 `case.json` 验证，脚本按契约
    注入必填字段，`scripts/final_check.py` 对 pass/fail/嵌套必填/类型不符/
    case_id 不匹配全部按预期判定（pass 或精准报错）。
+5. 保持率基准缺失语义（2026-12-22 本地复测）：配置基准为不存在的 3/5 时，保留
+   `retention_baseline_cycle` 为配置值、全部 `capacity_retention_pct` 为 null、
+   `status=partial`，并在 `missing_data` 记录 `retention_baseline_missing`；
+   基准存在（1/2）时数值与原来一致（如 [100, 83.3333]、[120, 100]），基准容量
+   为零或缺失时保持 null 不补造。
+6. 图稿与异常路径（2026-12-22 本地复测）：CE=131/140/150/负值均落在效率面板
+   内（基线会把 >130 或负值裁到面板外）；`case_id` 为 `team/case-1`、`../escape`、
+   `.`、`..`、符号链接、已存在同名文件等非常规值时不再崩溃，根目录 result.json
+   与 figure.svg 正常生成、保留真实 case_id，并记录 `case_id_subdir_skipped`。
 
 已知限制：① 工步的 CC/CV 边界依赖电流衰减幅度与电压平台，稀疏采样下可能把
 CV 末段并入静置，导致充电容量小幅偏低（本地样例约 0.2%）；② 若 CSV 既无状态、
