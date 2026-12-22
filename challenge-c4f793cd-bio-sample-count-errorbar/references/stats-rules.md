@@ -1,49 +1,46 @@
 # 统计规则参考（S04）
 
-来源：赛题 task.md「统计处理规则」「输入材料与任务范围」原文。本文件是脚本 `make_plot.py` 实现口径的逐条依据，供运行期 Agent 核对。
+本文件与 `make_plot.py` 实现口径一致，依据赛题 task.md 与维护者公开契约。
 
-## 1. 技术重复 → 个体级聚合（必须先做）
+## 1. 技术重复 → 个体级聚合
 
-- 同一样本（独立个体）的多次技术重复，先按规定聚合，得到「个体级观测值」。
-- 之后 n、中心值、误差线**全部在个体级计算**；绝不允许把技术重复条数当独立样本数。
-- 聚合口径：
-  - **linear**：算术均值 `mean(x)`。
-  - **log**：先对原始测量取 `log10`，再做聚合（`mean(log10(x))` = 几何均值在 log 尺度上的值）。
+按 `(group, unit)` 聚合，其中 `technical` 列标识技术重复（`technical=null` 时每个个体只有一条测量）。
 
-## 2. 样本数 n
+- `linear`：个体级观测值 = 该个体全部有效测量值的算术均值。
+- `log`：先对每个原始测量值取 `log10`，个体级观测值 = 有效 `log10` 值的均值；显示时回变换 `10^w`。
 
-- n = 该组的**独立个体**数量（聚合到个体级后计）。
-- 配对设计：先把数据转置成「个体 × 组别」矩阵，**任一条件缺失的个体整体剔除**（整行删除），再计 n。
+缺值标记（空、NA、NaN、`<LOD`、`<LOQ` 等）不参与聚合；全缺的个体不进入统计。
 
-## 3. 组中心值
+## 2. 组别与 n
 
-- **linear**：个体级观测值的算术均值。
-- **log**：个体级 log 观测值的均值，再 `10^` 回变换 = 几何均值 `10^(mean(log10(x_i)))`。
+- 只保留 `design.json` 的 `groups` 中列出的组，横轴按 `groups` 顺序。
+- n = 组内独立个体数（不是技术重复条数）。
+- `paired=true`：按个体 `unit` 跨组配对；缺少任一目标组的个体在所有组整体剔除。
 
-## 4. 误差线（个体级计算）
+## 3. 中心值
 
-误差线类型由 design.json 声明，不自行选择：
+- `linear`：个体级观测值的算术均值。
+- `log`：个体级 log10 观测值均值回变换 `10^mean(log10)` = 几何均值。
 
-- **SEM**：`sem = std(x, ddof=1) / sqrt(n)`。
-- **SD**：`std(x, ddof=1)`。
-- **95% CI**：`sem × t_{0.975, n−1}`（n>1；用 t 分布）。
-- **range**：`(max − min) / 2`。
+## 4. 误差线
 
-log 口径下，误差在 log 尺度计算，回变换得到非对称区间：
+`design.json` 的 `error_bar` 只支持：
+
+- `SD`：个体级观测值（log 口径为 log10 值）的样本标准差，ddof=1。
+- `SEM`：`SD / sqrt(n)`。
+- `CI95`：`t_{0.975, n-1} * SEM`（t 分布，df=n-1；n=1 时误差为 0）。
+
+log 口径下误差在 log10 尺度计算，回变换得到原单位非对称区间：
 
 ```
-center_disp   = 10^center_log
-error_low     = center_disp - 10^(center_log - e)
-error_high    = 10^(center_log + e) - center_disp
+center = 10^mean_w
+lower  = 10^(mean_w - e_w)
+upper  = 10^(mean_w + e_w)
 ```
 
-图中纵轴、caption.txt、result.json 的数值一律用**回变换后的原单位**（error_low / error_high 为实际绘制区间），保证图文一致。
+## 5. 图与图注
 
-## 5. 图注一致性
-
-英文 caption.txt 必须写明：每组 n、中心值类型（arithmetic mean / geometric mean）、误差线类型（SEM/SD/95% CI/range）、口径（linear / log10 back-transformed）、是否配对；这些数字必须与图中绘制的散点/中心/误差线、result.json 完全一致。
-
-## 6. 能力边界
-
-- 不做显著性检验（p 值），不推导新的科学结论，不自行选择新统计方法。
-- 所有汇总规则来自 design.json；读不到就如实报错，禁止硬编码具体组名/数值。
+- 图中散点=个体级观测值；中心标记=center；误差线=[lower, upper]；配对连线连接同一个体跨组的点。
+- 纵轴包含所有点与误差线上下界并留边距，不截断。
+- 英文 `caption.txt` 写明唯一误差线类型、`unit_name`、每组 `n = <整数>`；有技术重复写 `technical`；log 口径写 `geometric`；配对写 `paired`。
+- 不做显著性检验，不自行选择统计方法。
