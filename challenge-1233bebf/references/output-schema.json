@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Relationship-graph arrow & layout correction result",
+  "type": "object",
+  "required": ["case_id", "status", "outputs", "corrections", "coverage", "change_records"],
+  "properties": {
+    "case_id": { "type": "string" },
+    "status": {
+      "enum": ["complete", "partial", "insufficient_evidence", "input_error"]
+    },
+    "outputs": {
+      "type": "object",
+      "required": ["corrected_image", "modification_report"],
+      "properties": {
+        "corrected_image": { "type": "string" },
+        "corrected_svg": { "type": "string" },
+        "modification_report": { "type": "string" }
+      }
+    },
+    "corrections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["issue", "from", "to"],
+        "properties": {
+          "node_or_edge": { "type": "string" },
+          "issue": { "type": "string" },
+          "from": { "type": "string" },
+          "to": { "type": "string" }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": ["artifacts_read", "present", "absent", "unreadable", "reason"],
+      "properties": {
+        "artifacts_read": { "type": "array", "items": { "type": "string" } },
+        "present": { "type": "array", "items": { "type": "string" } },
+        "absent": { "type": "array", "items": { "type": "string" } },
+        "unreadable": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string" }
+      }
+    },
+    "change_records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["at", "change"],
+        "properties": {
+          "at": { "type": "string" },
+          "change": { "type": "string" }
+        }
+      }
+    },
+    "uncertainty": { "type": "array", "items": { "type": "string" } }
+  }
+}
